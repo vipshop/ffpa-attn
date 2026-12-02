@@ -25,6 +25,11 @@ try:
   CUDA_QUANT_SPLIT_D_AVAILABLE = bool(
     getattr(_cuda_ext, "CUDA_QUANT_SPLIT_D_AVAILABLE", False)
   )
+  # Absent from builds without the fused A2A family (ENABLE_FFPA_A2A_EXT);
+  # getattr keeps the whole extension importable in that case.
+  _ffpa_attn_a2a_cuda = getattr(_cuda_ext, "ffpa_attn_forward_a2a", None)
+  CUDA_A2A_AVAILABLE = bool(getattr(_cuda_ext, "CUDA_A2A_AVAILABLE", False))
+  CUDA_A2A_HEADDIMS = tuple(getattr(_cuda_ext, "CUDA_A2A_HEADDIMS", ()))
   CUDA_BWD_AVAILABLE = False
   _CUDA_IMPORT_ERROR = None
 except Exception as exc:
@@ -38,6 +43,9 @@ except Exception as exc:
   CUDA_CUTE_TMA_AVAILABLE = False
   CUDA_FP8_SM89_AVAILABLE = False
   CUDA_QUANT_SPLIT_D_AVAILABLE = False
+  _ffpa_attn_a2a_cuda = None
+  CUDA_A2A_AVAILABLE = False
+  CUDA_A2A_HEADDIMS = ()
   CUDA_BWD_AVAILABLE = False
   _CUDA_IMPORT_ERROR = exc
 
@@ -72,6 +80,7 @@ def get_cuda_backend_impl() -> CudaBackendImpl:
 
 from ._ffpa_bwd import _ffpa_attn_backward_cuda
 from ._ffpa_fwd import _ffpa_attn_forward_cuda
+from ._ffpa_a2a import ffpa_attn_a2a_func
 
 _OP_NAMESPACE = "ffpa_attn"
 
@@ -241,11 +250,60 @@ def _fwd_cuda_fake(
   return O, softmax_lse
 
 
+# ffpa_attn::_fwd_a2a_cuda
+#
+# Fused attention + QKVO all-to-all: q/k/v are [W, B, S_local, HC, D]
+# receive-major planes and the returned tensor is the contiguous send-major
+# O buffer. ``out`` is declared mutable so an autograd/compile pass keeps
+# the caller-provided all-to-all send buffer as the write target instead of
+# inserting a copy; it must NOT be functionalized (no
+# test_aot_dispatch_dynamic in the tests), which matches the eager-only
+# contract of the fused path.
+torch.library.define(
+  f"{_OP_NAMESPACE}::_fwd_a2a_cuda",
+  "(Tensor q, Tensor k, Tensor v, Tensor(a!) out, float softmax_scale) "
+  "-> Tensor(a!)",
+)
+
+
+@torch.library.impl(f"{_OP_NAMESPACE}::_fwd_a2a_cuda", "CUDA")
+def _fwd_a2a_cuda_torch_op(
+  q: torch.Tensor,
+  k: torch.Tensor,
+  v: torch.Tensor,
+  out: torch.Tensor,
+  softmax_scale: float,
+) -> torch.Tensor:
+  if _ffpa_attn_a2a_cuda is None:
+    raise RuntimeError(
+      "ffpa_attn_a2a_func: the fused A2A kernel was not compiled. Rebuild "
+      "with ENABLE_FFPA_A2A_EXT=1 on top of the sm_120 CuTe/TMA extension "
+      "(--ext all) and include the needed head dims and dtypes. "
+      f"Original import error: {_CUDA_IMPORT_ERROR}"
+    )
+  _ffpa_attn_a2a_cuda(q, k, v, out, softmax_scale)
+  return out
+
+
+@torch.library.register_fake(f"{_OP_NAMESPACE}::_fwd_a2a_cuda")
+def _fwd_a2a_cuda_fake(
+  q: torch.Tensor,
+  k: torch.Tensor,
+  v: torch.Tensor,
+  out: torch.Tensor,
+  softmax_scale: float,
+) -> torch.Tensor:
+  return out
+
+
 __all__ = [
   "_ffpa_attn_forward_cuda",
   "_ffpa_attn_backward_cuda",
+  "ffpa_attn_a2a_func",
   "CUDA_FWD_AVAILABLE",
   "CUDA_TMA_AVAILABLE",
   "CUDA_CUTE_TMA_AVAILABLE",
+  "CUDA_A2A_AVAILABLE",
+  "CUDA_A2A_HEADDIMS",
   "CUDA_BWD_AVAILABLE",
 ]

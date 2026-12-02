@@ -325,6 +325,14 @@ WS split-D 变体（`launch_cute_fwd_split_d_ws_sm120`）已被禁用：`setmaxn
 - review 修复：split_d/m4n2 下一 tile prefetch 前置 `__syncthreads()`（最后 d_chunk 跳过 post-wait 时 stage 0 重发与滞后读竞态，(kDChunksQK-1)%S≠S-1 触发如 D=832/1024；零性能回退）。
 - 已知债务：G2S copy 无谓词——非 tile 对齐 Nq/Nkv 物理越界读（数值被 mask 掩盖，non-aligned task 通过），待 ZFILL/谓词化重构。属兼容路径（生产 sm120 走 TMA 家族）。
 
+### 4.6 A2A receive/send-major persist-D（PC-22，2026-12-02）
+
+`ffpa_attn_a2a_func(q,k,v,out=None,scale=None)` 是独立于 `ffpa_attn_func` 的 eager-only 入口，不走 SDPA fallback。它复用 persist-D 的 WS producer/consumer、MMA、online softmax 与归一化数值链，只改变 gmem 坐标：Q/K/V 直接消费 NCCL receive-major `[W,B,S_local,HC,D]` plane（通常是 packed `[W,B,S_local,3,HC,D]` 的 `unbind(3)` 视图），O 直接写连续 send-major buffer，省掉 attention 两侧的 relayout。
+
+kernel 保持逻辑 `Nq=W*S_local`、`Nb=B`，使每行 Q attend 完整 KV 序列；逻辑 tile `(w,local)` 到物理 tile 的映射为 `(w*B+b)*TPS+local`，其中 `TPS=S_local/128`。通信不在 CUDA kernel 内发起：cache-dit `UlyssesAttentionA2A` 在 host 侧按 head group 预发 QKV async all-to-all，逐组执行 `wait → ffpa_attn_a2a_func(out=...) → async O all-to-all`，以相邻组的通信覆盖当前组 attention。
+
+范围仅为 sm120、stage 2、fp16/bf16、dense MHA、D∈{32,64,96,128}、`S_local%128==0`；不支持 bias/causal/dropout/GQA/LSE/backward，形状或 stride 不符时响亮报错。构建必须包含请求的 dtype/head_dim，准确能力由 `ffpa_attn.cuda.CUDA_A2A_HEADDIMS` 暴露。PRO 5000 上 4096 token CP2/CP4 auto 分别 1.4206x/1.3907x，4608 token 为 1.1201x/1.3358x；G3 的 312 次 attention 中 310 次与 NCCL 有时间交集，G1 为 0/52。FLUX 4-step 输出与 standard 逐像素一致；CP2 A2A 1.51s 快于 standard 1.56s 但慢于既有 async 1.44s，CP4 A2A 0.94s 对比 standard 1.01s。完整验证与 D32/96 构建限制见 RFC PC-22 完成清单。
+
 ---
 
 ## 5. CUTE FP8 路径
@@ -642,6 +650,7 @@ softmax_scale 恒按真实 D（Python 解析 `1/sqrt(D_og)`）。
 
 - **CPU dispatch 开销**：fast path 已省 ~20µs；剩余是 CUDABackend 构建 / tensor slice/copy op / 多 launch。CUDA graph 捕获友好化（native TMA 的每调用 cudaMalloc/Memcpy descriptor 改常驻池）在 graph 场景有价值。
 - **cache-dit 集成侧**：✅ 三族 NHD/strided 全量直传后，`_keep_or_pack` 物化兜底已移除（2026-08-28，cache-dit@4b5c977），契约外布局由 C++ layout gate 显式报错。
+- **A2A 通算重叠（PC-22）**：✅ `ffpa_attn_a2a_func` + cache-dit `UlyssesAttentionA2A` 已完成（2026-12-02）。ffpa 负责 receive/send-major 物理布局 attention，cache-dit 负责 host NCCL head-group 流水；PRO 5000 微基准快于 standard Ulysses 1.12~1.42x，nsys 有直接重叠证据。适用边界与 FLUX 对照见 §4.6 和 RFC 完成清单。
 - **5090/PRO 5000 差异**：fp8 bench 默认配置已统一为 QK int8（int8 MMA + int32 acc）+ PV f16 acc（fp8 MMA + f16 acc），两卡同配置；剩余差异是硬件吞吐/带宽（消费卡 vs 专业卡），发布基准仍须分卡标注绝对数字。
 
 ---

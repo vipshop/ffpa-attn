@@ -1,3 +1,4 @@
+from .cuda import ffpa_attn_a2a_func
 from .ffpa_attn_interface import ffpa_attn_func, ffpa_attn_varlen_func
 from .functional import (
   Backend,
@@ -18,5 +19,6 @@ __all__ = [
   "is_nhd_zero_copy_input",
   "ffpa_attn_func",
   "ffpa_attn_varlen_func",
+  "ffpa_attn_a2a_func",
   "__version__",
 ]
