@@ -73,6 +73,7 @@ requested shape/device is outside a backend's contract:
 | `8 <= Nq < 512` or `Nkv < 512` (short sequences) | SDPA (`Nq in [1, 8)` still uses the native decode path) |
 | CuTe-DSL hardware/shape mismatch | SDPA |
 | `forward_backend='sdpa'` | always SDPA |
+| SM120 CUDA low-wave inference with the CuTe-TMA impl hint: packed `D=128`, aligned dense self-MHA, `Nq=Nkv>=2048`, `acc='f32'`, `stages>=2`, and at most `2/3` of SMs filled | SDPA when its actual backend choice is FlashAttention; other impl hints, shapes, layouts, quantized paths, and SDPA backends keep the FFPA kernel |
 
 Everything else (unsupported dtype, `attn_mask` under CuTe-DSL,
 `dropout_p > 0` under CuTe-DSL, invalid backend combinations) raises

@@ -123,6 +123,14 @@ public API raises rather than silently misreading `[B, N, H, D]`.
   "rebuild with `ENABLE_FFPA_CUDA_INPUT_FP16=1`" error; fp32 masks are
   downcast to the query dtype by the Python layer.
 - `attn_mask` + `is_causal=True` is rejected for every backend.
+- On SM120, the no-grad fast path routes packed `D=128` dense self-MHA to
+  FlashAttention SDPA when `Nq=Nkv>=2048` is 128-aligned and the persist-D
+  grid fills at most `2/3` of the SMs. This avoids the measured low-wave
+  penalty. It requires the CuTe-TMA impl hint (`enable_tma=enable_cute=True`),
+  `acc="f32"`, `stages>=2`, and an actual FlashAttention SDPA selection;
+  causal/cross/GQA, strided inputs, quantized paths, and other SDPA backends
+  keep the FFPA kernel. Packed NHD output stays contiguous, and routed outputs
+  are bit-identical to `torch.nn.functional.scaled_dot_product_attention`.
 
 ## Building
 
