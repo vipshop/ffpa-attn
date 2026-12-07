@@ -11,9 +11,11 @@ from __future__ import annotations
 import os
 import math
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
+from torch.nn.attention import SDPBackend
 
 from .logger import init_logger
 from .triton import (
@@ -58,6 +60,7 @@ except Exception:
   CudaBackendImpl = None
 
 logger = init_logger(__name__)
+_FUSED_SDP_CHOICE = getattr(torch, "_fused_sdp_choice", None)
 
 if TYPE_CHECKING:
   from typing import Tuple, Union, Optional  # noqa: F401
@@ -183,6 +186,20 @@ def _is_sm120_or_later() -> bool:
     return False
   major, minor = torch.cuda.get_device_capability()
   return (major, minor) >= (12, 0)
+
+
+@lru_cache(maxsize=16)
+def _device_arch_and_sm(device: torch.device) -> tuple[int, int]:
+  """Return cached architecture and SM count for low-wave routing.
+
+  The router accepts exact SM120 only; other architectures need independent
+  crossover measurements. Device properties are immutable for the process.
+
+  :param device: CUDA tensor device.
+  :returns: ``(major, multi_processor_count)`` for ``device``.
+  """
+  properties = torch.cuda.get_device_properties(device)
+  return properties.major, properties.multi_processor_count
 
 
 def _cuda_cute_tma_available() -> bool:
@@ -332,6 +349,74 @@ def _fp4_delta_s_query_chunk_rows(
   return int(blocks) * 128
 
 
+def _should_route_low_wave_sdpa(
+  query: torch.Tensor,
+  key: torch.Tensor,
+  value: torch.Tensor,
+  is_causal: bool,
+  scale: float | None,
+  enable_gqa: bool,
+  forward_backend: CUDABackend,
+  nhd: bool,
+) -> bool:
+  """Whether the measured SM120 low-wave regime favors FA2 SDPA.
+
+  The 128-row CTA estimate applies only to the D=128 persist-D kernel. Cheap
+  shape checks precede the cached device query; the ambient SDPA backend query
+  is last so high-wave calls pay neither that query nor a fallback.
+
+  :param query: Query tensor in the public BHND or NHD layout.
+  :param key: Key tensor with the same layout as ``query``.
+  :param value: Value tensor with the same layout as ``query``.
+  :param is_causal: Whether causal attention was requested.
+  :param scale: Optional pre-softmax scale forwarded to SDPA.
+  :param enable_gqa: SDPA GQA flag forwarded to the backend query.
+  :param forward_backend: Resolved CUDA backend configuration.
+  :param nhd: Whether the public packed layout is NHD rather than BHND.
+  :returns: True only for packed, aligned dense self-MHA shapes that fill at
+      most two thirds of the SMs and whose actual SDPA choice is FA2.
+  """
+  if (
+    _FUSED_SDP_CHOICE is None or CudaBackendImpl is None or is_causal
+    or forward_backend.enable_fp8 or forward_backend.enable_fp4
+    or forward_backend.acc != "f32" or forward_backend.stages < 2
+  ):
+    return False
+  seq_axis = 1 if nhd else 2
+  nq, nkv = query.size(seq_axis), key.size(seq_axis)
+  if (
+    query.device.type != "cuda" or query.size(-1) != 128 or nq != nkv
+    or nq < 2048 or nq % 128 != 0
+    or forward_backend.impl_hint != CudaBackendImpl.CUTE_TMA
+  ):
+    return False
+  head_axis = 2 if nhd else 1
+  hq, hkv = query.size(head_axis), key.size(head_axis)
+  if (
+    hq != hkv or not query.is_contiguous() or not key.is_contiguous()
+    or not value.is_contiguous()
+  ):
+    return False
+  major, sm_count = _device_arch_and_sm(query.device)
+  total_ctas = query.size(0) * hq * (nq // 128)
+  if major != 12 or 3 * total_ctas > 2 * sm_count:
+    return False
+  if os.environ.get("FFPA_FORCE_NO_SDPA_FALLBACK", "0") not in ("", "0"):
+    return False
+  if nhd:
+    query, key, value = (t.permute(0, 2, 1, 3) for t in (query, key, value))
+  return _FUSED_SDP_CHOICE(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    scale=scale,
+    enable_gqa=enable_gqa,
+  ) == SDPBackend.FLASH_ATTENTION.value
+
+
 def _ffpa_attn_forward(
   query: torch.Tensor,
   key: torch.Tensor,
@@ -345,7 +430,9 @@ def _ffpa_attn_forward(
   validation and the autograd Function wrapper.
 
   Currently supports the CUDA backend only; Triton / CuTeDSL inference
-  fast paths may be added in the future.
+  fast paths may be added in the future. A narrow SM120 D=128 dense self-MHA
+  regime delegates directly to FA2 SDPA when the FFPA grid fills at most two
+  thirds of the SMs; the full autograd/meta path is intentionally unchanged.
 
   Returns ``None`` when the config needs the full :func:`ffpa_attn_func`
   chain (grad mode on, small-D with the backend gate disabled, ``D > 1024``,
@@ -384,6 +471,28 @@ def _ffpa_attn_forward(
     forward_backend.fp4_hybrid = bool(forward_backend.enable_fp4 and is_causal)
   _apply_cuda_backend_hint(forward_backend, query.device)
   _cuda_input_guard_and_mask_downcast(query, None)  # fp16 guard only here
+  # Keep this cheap prefilter a strict subset of the helper's full conditions.
+  if (
+    not is_causal and not forward_backend.enable_fp8
+    and not forward_backend.enable_fp4 and query.size(-1) == 128 and nq == nkv
+    and nq >= 2048 and nq % 128 == 0 and _should_route_low_wave_sdpa(
+      query, key, value, is_causal, scale, enable_gqa, forward_backend, nhd
+    )
+  ):
+    q, k, v = query, key, value
+    if nhd:
+      q, k, v = (t.permute(0, 2, 1, 3) for t in (q, k, v))
+    out = torch._C._nn.scaled_dot_product_attention(
+      q,
+      k,
+      v,
+      attn_mask=None,
+      dropout_p=0.0,
+      is_causal=False,
+      scale=scale,
+      enable_gqa=enable_gqa,
+    )
+    return out.permute(0, 2, 1, 3) if nhd else out
   scale_v = 1.0 / math.sqrt(query.size(-1)) if scale is None else float(scale)
 
   def _run(q: torch.Tensor) -> torch.Tensor:

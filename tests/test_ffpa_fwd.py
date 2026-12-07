@@ -137,6 +137,13 @@ def _require_cuda_forward_impl() -> None:
     pytest.skip("CUDA forward backend was not compiled")
 
 
+def _require_cuda_cute_tma_forward() -> None:
+  _require_cuda_forward_impl()
+  from ffpa_attn.cuda import CUDA_CUTE_TMA_AVAILABLE
+  if torch.cuda.get_device_capability()[0] != 12 or not CUDA_CUTE_TMA_AVAILABLE:
+    pytest.skip("SM120 CuTe-TMA forward backend was not compiled")
+
+
 def _force_cuda_backend_unavailable(monkeypatch) -> None:
   monkeypatch.setattr(ffpa_attn_functional, "_ffpa_attn_forward_cuda", None)
 
@@ -363,6 +370,234 @@ def test_ffpa_attn_func_cuda_small_d_disabled_falls_back_to_sdpa(monkeypatch):
   torch.testing.assert_close(
     out, _sdpa_ref(q, k, v), **_tolerance(torch.bfloat16)
   )
+
+
+def _spy_low_wave_route(monkeypatch):
+  calls = {"sdpa": 0, "cuda": 0}
+  original_sdpa = torch._C._nn.scaled_dot_product_attention
+  original_cuda = ffpa_attn_functional._ffpa_attn_forward_cuda
+
+  def _sdpa_spy(*args, **kwargs):
+    calls["sdpa"] += 1
+    return original_sdpa(*args, **kwargs)
+
+  def _cuda_spy(*args, **kwargs):
+    calls["cuda"] += 1
+    return original_cuda(*args, **kwargs)
+
+  monkeypatch.setattr(torch._C._nn, "scaled_dot_product_attention", _sdpa_spy)
+  monkeypatch.setattr(
+    ffpa_attn_functional, "_ffpa_attn_forward_cuda", _cuda_spy
+  )
+  return calls
+
+
+@pytest.mark.parametrize(
+  "ambient",
+  [None, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH],
+  ids=["default", "efficient", "math"],
+)
+@pytest.mark.parametrize(
+  "B,H,Hkv,Nq,Nkv,D,causal,eligible",
+  [
+    (1, 2, 2, 2048, 2048, 128, False, True),
+    (1, 4, 4, 2048, 2048, 128, False, True),
+    (2, 1, 1, 4608, 4608, 128, False, True),
+    (1, 1, 1, 9344, 9344, 128, False, True),
+    (1, 1, 1, 9472, 9472, 128, False, False),
+    (1, 6, 6, 2048, 2048, 128, False, False),
+    (1, 1, 1, 1024, 1024, 128, False, False),
+    (1, 1, 1, 2048, 2048, 64, False, False),
+    (1, 1, 1, 2048, 2048, 128, True, False),
+    (1, 1, 1, 2048, 1024, 128, False, False),
+    (1, 2, 1, 2048, 2048, 128, False, False),
+    (1, 1, 1, 2050, 2050, 128, False, False),
+  ],
+  ids=[
+    "low-wave",
+    "threshold",
+    "batch",
+    "ctas73",
+    "ctas74",
+    "high-wave",
+    "short",
+    "d64",
+    "causal",
+    "cross",
+    "gqa",
+    "unaligned",
+  ],
+)
+def test_ffpa_attn_func_cuda_low_wave_routing(
+  monkeypatch, ambient, B, H, Hkv, Nq, Nkv, D, causal, eligible
+):
+  _require_cuda_cute_tma_forward()
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  monkeypatch.setattr(
+    ffpa_attn_functional,
+    "_device_arch_and_sm",
+    lambda device: (12, 110),
+  )
+  calls = _spy_low_wave_route(monkeypatch)
+  torch.manual_seed(0)
+  q = torch.randn(B, H, Nq, D, dtype=torch.bfloat16, device="cuda")
+  k = torch.randn(B, Hkv, Nkv, D, dtype=torch.bfloat16, device="cuda")
+  v = torch.randn_like(k)
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False, enable_tma=True, enable_cute=True, acc="f32", stages=2
+  )
+  if ambient is None:
+    with torch.no_grad():
+      out = ffpa_attn_func(
+        q,
+        k,
+        v,
+        is_causal=causal,
+        enable_gqa=H != Hkv,
+        forward_backend=backend,
+      )
+  else:
+    with sdpa_kernel(ambient):
+      with torch.no_grad():
+        out = ffpa_attn_func(
+          q,
+          k,
+          v,
+          is_causal=causal,
+          enable_gqa=H != Hkv,
+          forward_backend=backend,
+        )
+  expect_sdpa = eligible and ambient is None
+  assert calls["sdpa"] == int(expect_sdpa)
+  assert calls["cuda"] == int(not expect_sdpa)
+  ref = F.scaled_dot_product_attention(
+    q, k, v, is_causal=causal, enable_gqa=H != Hkv
+  )
+  if expect_sdpa:
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+  else:
+    torch.testing.assert_close(out, ref, **_tolerance(torch.bfloat16))
+
+
+def test_ffpa_attn_func_cuda_low_wave_respects_fallback_kill_switch(
+  monkeypatch
+):
+  _require_cuda_cute_tma_forward()
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "1")
+  monkeypatch.setattr(
+    ffpa_attn_functional,
+    "_device_arch_and_sm",
+    lambda device: (12, 110),
+  )
+  calls = _spy_low_wave_route(monkeypatch)
+  q, k, v = _alloc_qkv(1, 2, 2048, 128, torch.bfloat16)
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False, enable_tma=True, enable_cute=True, acc="f32", stages=2
+  )
+  with torch.no_grad():
+    out = ffpa_attn_func(q, k, v, forward_backend=backend)
+  assert calls == {"sdpa": 0, "cuda": 1}
+  torch.testing.assert_close(
+    out, _sdpa_ref(q, k, v), **_tolerance(torch.bfloat16)
+  )
+
+
+@pytest.mark.parametrize(
+  "enable_tma,enable_cute",
+  [(False, False), (True, False)],
+  ids=["native", "tma"],
+)
+def test_ffpa_attn_func_cuda_low_wave_requires_cute_tma(
+  monkeypatch, enable_tma, enable_cute
+):
+  _require_cuda_cute_tma_forward()
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  monkeypatch.setattr(
+    ffpa_attn_functional, "_device_arch_and_sm", lambda device: (12, 110)
+  )
+  calls = _spy_low_wave_route(monkeypatch)
+  q, k, v = _alloc_qkv(1, 2, 2048, 128, torch.bfloat16)
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False,
+    enable_tma=enable_tma,
+    enable_cute=enable_cute,
+    acc="f32",
+    stages=2,
+  )
+  with torch.no_grad():
+    out = ffpa_attn_func(q, k, v, forward_backend=backend)
+  assert calls == {"sdpa": 0, "cuda": 1}
+  torch.testing.assert_close(
+    out, _sdpa_ref(q, k, v), **_tolerance(torch.bfloat16)
+  )
+
+
+@requires_cuda_fp16
+def test_ffpa_attn_func_cuda_low_wave_fp16_bit_exact(monkeypatch):
+  _require_cuda_cute_tma_forward()
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  monkeypatch.setattr(
+    ffpa_attn_functional, "_device_arch_and_sm", lambda device: (12, 110)
+  )
+  calls = _spy_low_wave_route(monkeypatch)
+  q, k, v = _alloc_qkv(1, 2, 2048, 128, torch.float16)
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False, enable_tma=True, enable_cute=True, acc="f32", stages=2
+  )
+  with torch.no_grad():
+    out = ffpa_attn_func(q, k, v, forward_backend=backend)
+  assert calls == {"sdpa": 1, "cuda": 0}
+  torch.testing.assert_close(out, _sdpa_ref(q, k, v), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+  "mode,dtype",
+  [("single_stage", torch.bfloat16), ("f16_acc", torch.float16)],
+  ids=["single-stage", "f16-acc"],
+)
+def test_ffpa_attn_func_cuda_low_wave_requires_validated_geometry(
+  monkeypatch, mode, dtype
+):
+  _require_cuda_cute_tma_forward()
+  from ffpa_attn.cuda import F16_ACC_AVAILABLE
+  if dtype is torch.float16 and (
+    not CUDA_INPUT_FP16_AVAILABLE or not F16_ACC_AVAILABLE
+  ):
+    pytest.skip("fp16 inputs with f16 accumulation were not compiled")
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  monkeypatch.setattr(
+    ffpa_attn_functional, "_device_arch_and_sm", lambda device: (12, 110)
+  )
+  calls = _spy_low_wave_route(monkeypatch)
+  q, k, v = _alloc_qkv(1, 2, 2048, 128, dtype)
+  backend_kwargs = {"stages": 1} if mode == "single_stage" else {"acc": "f16"}
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False, enable_tma=True, enable_cute=True, **backend_kwargs
+  )
+  with torch.no_grad():
+    out = ffpa_attn_func(q, k, v, forward_backend=backend)
+  assert calls == {"sdpa": 0, "cuda": 1}
+  torch.testing.assert_close(out, _sdpa_ref(q, k, v), **_tolerance(dtype))
+
+
+def test_ffpa_attn_func_cuda_low_wave_preserves_fp16_capability_error(
+  monkeypatch
+):
+  _require_cuda_cute_tma_forward()
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setattr(ffpa_attn_functional, "CUDA_INPUT_FP16_AVAILABLE", False)
+  q, k, v = _alloc_qkv(1, 2, 2048, 128, torch.float16)
+  backend = ffpa_attn_functional.CUDABackend(
+    backward=False, enable_tma=True, enable_cute=True, acc="f32", stages=2
+  )
+  with torch.no_grad():
+    with pytest.raises(RuntimeError, match="ENABLE_FFPA_CUDA_INPUT_FP16=1"):
+      ffpa_attn_func(q, k, v, forward_backend=backend)
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fp16", "bf16"])

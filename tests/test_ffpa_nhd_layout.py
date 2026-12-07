@@ -61,6 +61,93 @@ def test_fp16_nhd_layout_bit_exact(B, H, Hkv, N, D, causal, monkeypatch):
   torch.testing.assert_close(out_n, out_b.permute(0, 2, 1, 3))
 
 
+def test_fp16_nhd_low_wave_sdpa_fallback(monkeypatch):
+  import ffpa_attn.functional as functional
+  from ffpa_attn.cuda import CUDA_CUTE_TMA_AVAILABLE
+
+  if not CUDA_CUTE_TMA_AVAILABLE:
+    pytest.skip("CuTe-TMA forward backend was not compiled")
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "1")
+  monkeypatch.setattr(
+    functional, "_device_arch_and_sm", lambda device: (12, 110)
+  )
+  B, H, N, D = 1, 2, 2048, 128
+  torch.manual_seed(0)
+  q, k, v = _mk(B, H, H, N, D)
+  with torch.no_grad():
+    out_b = ffpa_attn_func(q, k, v, forward_backend=_backend())
+
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  original_sdpa = torch._C._nn.scaled_dot_product_attention
+  sdpa_calls = [0]
+
+  def _sdpa_spy(*args, **kwargs):
+    sdpa_calls[0] += 1
+    return original_sdpa(*args, **kwargs)
+
+  def _unexpected_cuda(*args, **kwargs):
+    raise AssertionError("low-wave NHD should use the SDPA fast path")
+
+  monkeypatch.setattr(torch._C._nn, "scaled_dot_product_attention", _sdpa_spy)
+  monkeypatch.setattr(functional, "_ffpa_attn_forward_cuda", _unexpected_cuda)
+  with torch.no_grad():
+    out_n = ffpa_attn_func(
+      _nhd(q),
+      _nhd(k),
+      _nhd(v),
+      forward_backend=_backend(tensor_layout="NHD"),
+    )
+  assert sdpa_calls[0] == 1
+  assert out_n.shape == (B, N, H, D) and out_n.is_contiguous()
+  torch.testing.assert_close(
+    out_n, out_b.permute(0, 2, 1, 3), atol=2e-2, rtol=2e-2
+  )
+  ref_n = torch.nn.functional.scaled_dot_product_attention(q, k, v).permute(
+    0, 2, 1, 3
+  )
+  torch.testing.assert_close(out_n, ref_n, atol=0, rtol=0)
+
+
+def test_fp16_nhd_low_wave_rejects_strided_inputs(monkeypatch):
+  import ffpa_attn.functional as functional
+  from ffpa_attn.cuda import CUDA_CUTE_TMA_AVAILABLE
+
+  if not CUDA_CUTE_TMA_AVAILABLE:
+    pytest.skip("CuTe-TMA forward backend was not compiled")
+  monkeypatch.setenv("FFPA_CUDA_ALLOW_SMALL_D", "1")
+  monkeypatch.setenv("FFPA_FORCE_NO_SDPA_FALLBACK", "0")
+  monkeypatch.setattr(
+    functional, "_device_arch_and_sm", lambda device: (12, 110)
+  )
+  B, H, N, D = 1, 2, 2048, 128
+  torch.manual_seed(0)
+  q, k, v = _fused_qkv(B, H, H, N, D)
+  assert not q.is_contiguous()
+  original_sdpa = torch._C._nn.scaled_dot_product_attention
+  original_cuda = functional._ffpa_attn_forward_cuda
+  calls = {"sdpa": 0, "cuda": 0}
+
+  def _sdpa_spy(*args, **kwargs):
+    calls["sdpa"] += 1
+    return original_sdpa(*args, **kwargs)
+
+  def _cuda_spy(*args, **kwargs):
+    calls["cuda"] += 1
+    return original_cuda(*args, **kwargs)
+
+  monkeypatch.setattr(torch._C._nn, "scaled_dot_product_attention", _sdpa_spy)
+  monkeypatch.setattr(functional, "_ffpa_attn_forward_cuda", _cuda_spy)
+  with torch.no_grad():
+    out = ffpa_attn_func(q, k, v, forward_backend=_backend(tensor_layout="NHD"))
+  assert calls == {"sdpa": 0, "cuda": 1}
+  assert out.shape == (B, N, H, D) and out.is_contiguous()
+  ref = torch.nn.functional.scaled_dot_product_attention(
+    q.permute(0, 2, 1, 3), k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
+  ).permute(0, 2, 1, 3)
+  torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 @pytest.mark.parametrize("pv", ["fp4", "fp8"], ids=["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("D", [128, 256], ids=["d128", "d256"])
