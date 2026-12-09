@@ -11,7 +11,7 @@ by the index you point pip at:
 The default install, `pip install -U ffpa-attn` with no index and no flags, is
 the pure-Python build -- the portable one, with no architecture, Python-version,
 torch or CUDA-toolkit constraint. The CUDA build is the same distribution name
-carrying a local version (`0.2.5+cu13`), which is what lets pip tell the two
+carrying a local version (`0.2.7+cu13`), which is what lets pip tell the two
 apart: it is what that index serves, and once installed it also outranks the
 plain release, so a later `pip install -U ffpa-attn` against PyPI will not
 quietly move you back to the pure-Python one.
@@ -78,7 +78,7 @@ pip install ffpa-attn --index-url https://vipshop.github.io/ffpa-attn/whl/cu13/ 
 > [!NOTE]
 > The CUDA index carries `ffpa-attn` alone -- no dependencies, and nothing else
 > -- so it cannot shadow anything, and `pip install ffpa-attn` with it means the
-> CUDA build (`0.2.5+cu13`) while the same command with no index means the
+> CUDA build (`0.2.7+cu13`) while the same command with no index means the
 > pure-Python build from PyPI. Where both indexes offer `ffpa-attn`, ours wins:
 > a local version sorts above the plain release, which is also why an already
 > installed pure-Python wheel no longer satisfies the requirement as-is.
@@ -102,7 +102,7 @@ pip install ffpa-attn --index-url https://vipshop.github.io/ffpa-attn/whl/cu13/ 
 > [!WARNING]
 > Going back to the pure-Python build is a reinstall, not a second install --
 > both builds are the `ffpa-attn` name and the `ffpa_attn/` package. An upgrade
-> request alone will not move you back, because `0.2.5+cu13` outranks `0.2.5`:
+> request alone will not move you back, because `0.2.7+cu13` outranks `0.2.7`:
 >
 > ```bash
 > pip uninstall -y ffpa-attn && pip install -U ffpa-attn
