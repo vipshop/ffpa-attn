@@ -242,7 +242,7 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
               "ffpa_attn: fp8 split_d D=", kHeadDim,
               " variant tag mismatch (wrapper dispatch vs plan)");
   const int bias_stages = (bias_plan.mode == 2) ? 2 : 1;
-  const auto make_tma_bias = [&](auto b4_c) {
+  [[maybe_unused]] const auto make_tma_bias = [&](auto b4_c) {
     constexpr int kBias4B = decltype(b4_c)::value;
     constexpr int bias_cols = kBc * (kBias4B ? 2 : 1);
     // Row-broadcast plane is the real [m_total, Nkv]; every demoted/dummy
@@ -264,9 +264,19 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
     auto sB = Layout<Shape<_1, Int<bias_cols>>, Stride<Int<bias_cols>, _1>>{};
     return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
   };
-  auto tma_bias_r16 = make_tma_bias(std::integral_constant<int, 0>{});
-  [[maybe_unused]] auto tma_bias_r32 =
-      make_tma_bias(std::integral_constant<int, 1>{});
+  // NOTES: CUtensorMap is a device-independent 64B host POD struct (no CUDA
+  // handle/allocation), so caching the dummy descriptor once avoids 2x
+  // cuTensorMapEncodeTiled per bias-free forward and is CUDA-Graph safe.
+  [[maybe_unused]] const auto get_dummy_tma_bias_r16 = []() -> const auto& {
+    static const auto kDummy = [] {
+      auto gB = make_tensor(make_gmem_ptr(&kBiasDummyAnchor),
+                            make_shape(int64_t{1}, int64_t{kBc}),
+                            make_stride(int64_t{kBc}, _1{}));
+      auto sB = Layout<Shape<_1, Int<kBc>>, Stride<Int<kBc>, _1>>{};
+      return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
+    }();
+    return kDummy;
+  };
   // Mode 3 pads the resident bytes to a whole kBc tile: tail tiles'
   // unclamped injection reads stay in-allocation (pad zero-filled by the
   // resident load).
@@ -292,7 +302,7 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   using TmaK = decltype(tma_k);
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
-  auto launch_kernel = [&](auto kernel, auto tma_bias_sel_arg) {
+  auto launch_kernel = [&](auto kernel, const auto& tma_bias_sel_arg) {
     ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytesBias, dev_id);
     kernel<<<grid, block, kSmemBytesBias, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel_arg, O_ptr, softmax_lse_ptr,
@@ -306,9 +316,9 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // below is instantiated once per compile-time tag (runtime plan -> tag).
   // The 8 config axes (qk_per_thread x v_per_channel x pv_acc_f16) select
   // the bools; the bias axis selects the tile mode x dtype.
-  const auto launch_with = [&](auto bias_tag, auto tma_bias_sel, auto mode_c,
-                               auto b4_c) {
-    using TmaBiasSel = decltype(tma_bias_sel);
+  const auto launch_with = [&](auto bias_tag, const auto& tma_bias_sel,
+                               auto mode_c, auto b4_c) {
+    using TmaBiasSel = std::decay_t<decltype(tma_bias_sel)>;
     const auto kernel_of = [&](auto qk_pt, auto v_pc, auto pv_f16) {
       return ffpa_fp8::split_d_fwd_cute_fp8_sm120<
           Traits, ElementO, TmaQ, TmaK, TmaV, TmaO, TmaBiasSel,
@@ -344,20 +354,17 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // D>=512 never instantiates the mode-2 variants (fp8_split_d_bias_plan
   // demotes mode 2 to 0 there; env.py mirrors this in the variant TU set).
   if constexpr (kBiasOn == 0) {
-    launch_with(std::integral_constant<int, 0>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 0>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   } else if constexpr (kBiasPlanMode == 2) {
-    if constexpr (kBias4BytesPerElem == 1)
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r32,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 1>{});
-    else
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    launch_with(std::integral_constant<int, 1>{},
+                make_tma_bias(std::integral_constant<int, kB4>{}),
+                std::integral_constant<int, 2>{},
+                std::integral_constant<int, kB4>{});
   } else {
-    launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 1>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   }

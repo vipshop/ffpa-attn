@@ -230,7 +230,7 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
               " variant tag mismatch (wrapper dispatch vs plan)");
   constexpr int kBiasSmemBudgetBytes = 99 * 1024;
   const int bias_stages = (bias_plan.mode == 2) ? 2 : 1;
-  const auto make_tma_bias = [&](auto mode_c, auto b4_c) {
+  [[maybe_unused]] const auto make_tma_bias = [&](auto mode_c, auto b4_c) {
     constexpr int kBiasModeT = decltype(mode_c)::value;
     constexpr int kBias4B = decltype(b4_c)::value;
     constexpr int bias_cols = kBc * (kBias4B ? 2 : 1);
@@ -265,14 +265,22 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
     }();
     return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
   };
-  [[maybe_unused]] auto tma_bias_d16 = make_tma_bias(
-      std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
-  [[maybe_unused]] auto tma_bias_d32 = make_tma_bias(
-      std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-  [[maybe_unused]] auto tma_bias_r16 = make_tma_bias(
-      std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
-  [[maybe_unused]] auto tma_bias_r32 = make_tma_bias(
-      std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+  // NOTES: CUtensorMap is a device-independent 64B host POD struct (no CUDA
+  // handle/allocation), so caching dummy descriptors once avoids 4x
+  // cuTensorMapEncodeTiled per bias-free forward and is CUDA-Graph safe.
+  [[maybe_unused]] const auto get_dummy_tma_bias_r =
+      [](auto b4_c) -> const auto& {
+    constexpr int kBias4B = decltype(b4_c)::value;
+    constexpr int bias_cols = kBc * (kBias4B ? 2 : 1);
+    static const auto kDummy = [] {
+      auto gB = make_tensor(make_gmem_ptr(&kBiasDummyAnchor),
+                            make_shape(int64_t{1}, int64_t{bias_cols}),
+                            make_stride(int64_t{bias_cols}, _1{}));
+      auto sB = Layout<Shape<_1, Int<bias_cols>>, Stride<Int<bias_cols>, _1>>{};
+      return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
+    }();
+    return kDummy;
+  };
   const int kSmemBytes =
       ((Traits::kSmemElems + 15) & ~15) +
       (int)((bias_plan.mode == 3)
@@ -292,7 +300,7 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
   using TmaK = decltype(tma_k);
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
-  auto launch_kernel = [&](auto kernel, auto tma_bias_sel) {
+  auto launch_kernel = [&](auto kernel, const auto& tma_bias_sel) {
     ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytes, dev_id);
     kernel<<<grid, block, kSmemBytes, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel, O_ptr, softmax_lse_ptr,
@@ -305,9 +313,9 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
   // kHasAttnBias/kBiasMode/kBias4B are template parameters (TMA box type),
   // so the variant table below is instantiated once per compile-time bias
   // tag combination; the runtime mode/dtype select the branch.
-  const auto dispatch = [&](auto bias_tag, auto tma_bias_sel, auto mode_c,
-                            auto b4_c) {
-    using TmaBiasSel = decltype(tma_bias_sel);
+  const auto dispatch = [&](auto bias_tag, const auto& tma_bias_sel,
+                            auto mode_c, auto b4_c) {
+    using TmaBiasSel = std::decay_t<decltype(tma_bias_sel)>;
     if (qk_per_thread) {
       // Per-thread QK quant (sage style): fragment-aligned dequant scales.
       if (v_per_channel && pv_acc_f16) {
@@ -363,38 +371,33 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
   };
   // Compile-time pinned variant: only this tag's kernel table instantiates.
   if constexpr (kBiasOn == 0) {
-    dispatch(std::integral_constant<int, 0>{}, tma_bias_r16,
+    dispatch(std::integral_constant<int, 0>{},
+             get_dummy_tma_bias_r(std::integral_constant<int, 0>{}),
              std::integral_constant<int, 0>{},
              std::integral_constant<int, 0>{});
   } else if constexpr (kBiasPlanMode == 1) {
-    if constexpr (kBias4BytesPerElem == 1)
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_d32,
-               std::integral_constant<int, 1>{},
-               std::integral_constant<int, 1>{});
-    else
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_d16,
-               std::integral_constant<int, 1>{},
-               std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    dispatch(std::integral_constant<int, 1>{},
+             make_tma_bias(std::integral_constant<int, 1>{},
+                           std::integral_constant<int, kB4>{}),
+             std::integral_constant<int, 1>{},
+             std::integral_constant<int, kB4>{});
   } else if constexpr (kBiasPlanMode == 2) {
-    if constexpr (kBias4BytesPerElem == 1)
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_r32,
-               std::integral_constant<int, 2>{},
-               std::integral_constant<int, 1>{});
-    else
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_r16,
-               std::integral_constant<int, 2>{},
-               std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    dispatch(std::integral_constant<int, 1>{},
+             make_tma_bias(std::integral_constant<int, 2>{},
+                           std::integral_constant<int, kB4>{}),
+             std::integral_constant<int, 2>{},
+             std::integral_constant<int, kB4>{});
   } else if constexpr (kBiasPlanMode == 3) {
-    if constexpr (kBias4BytesPerElem == 1)
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_r32,
-               std::integral_constant<int, 3>{},
-               std::integral_constant<int, 1>{});
-    else
-      dispatch(std::integral_constant<int, 1>{}, tma_bias_r16,
-               std::integral_constant<int, 3>{},
-               std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    dispatch(std::integral_constant<int, 1>{},
+             get_dummy_tma_bias_r(std::integral_constant<int, kB4>{}),
+             std::integral_constant<int, 3>{},
+             std::integral_constant<int, kB4>{});
   } else {
-    dispatch(std::integral_constant<int, 1>{}, tma_bias_r16,
+    dispatch(std::integral_constant<int, 1>{},
+             get_dummy_tma_bias_r(std::integral_constant<int, 0>{}),
              std::integral_constant<int, 0>{},
              std::integral_constant<int, 0>{});
   }
