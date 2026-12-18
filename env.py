@@ -1804,11 +1804,7 @@ with r in {0, 1}. See `_fp16_impl_variants` in `env.py`.
     ),
     (
       "launch_fp4_quant_qkv_fused_sm120",
-      "(const torch::Tensor&, torch::Tensor&, torch::Tensor&, "
-      "torch::Tensor&, torch::Tensor&, torch::Tensor&, "
-      "const torch::Tensor&, const torch::Tensor&, torch::Tensor&, "
-      "torch::Tensor&, const torch::Tensor&, const torch::Tensor&, "
-      "torch::Tensor&, torch::Tensor&, long, long, bool, bool)",
+      "(const ffpa_fp4::Fp4QuantQkvFusedArgs&)",
       128,
     ),
   ]

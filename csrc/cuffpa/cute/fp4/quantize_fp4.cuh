@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 #include <torch/types.h>
 
+#include "device_info.h"
 #include "fp4_gemm.cuh"
 
 namespace ffpa_fp4 {
@@ -793,10 +794,7 @@ void launch_fp4_quant_vt_t(const torch::Tensor& input, torch::Tensor& output,
             input.size(2));
   auto kernel = fp4_quant_trans_kernel<T, kHeadDim>;
   if constexpr (kDynamicSmem) {
-    TORCH_CHECK(cudaFuncSetAttribute(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    kSmemBytes) == cudaSuccess,
-                "fp4 V-transpose quantize smem opt-in failed for D=", kHeadDim);
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytes, input.get_device());
   }
   kernel<<<grid, block, kSmemBytes, stream>>>(
       reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<uint8_t>(),
@@ -826,11 +824,7 @@ void launch_mxfp8_quant_vt_t(const torch::Tensor& input, torch::Tensor& output,
             input.size(2));
   auto kernel = mxfp8_quant_trans_kernel<T, kHeadDim>;
   if constexpr (kDynamicSmem) {
-    TORCH_CHECK(
-        cudaFuncSetAttribute(kernel,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             kSmemBytes) == cudaSuccess,
-        "mxfp8 V-transpose quantize smem opt-in failed for D=", kHeadDim);
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytes, input.get_device());
   }
   kernel<<<grid, block, kSmemBytes, stream>>>(
       reinterpret_cast<const T*>(input.data_ptr()), output.data_ptr<uint8_t>(),
@@ -1061,7 +1055,10 @@ __global__ void fp4_quant_fused_qkv_kernel(
     uint8_t* __restrict__ v_sf, int v_num_tokens, int64_t v_s_bz, int64_t v_s_h,
     int64_t v_s_seq, int64_t v_s_out_bz, int64_t v_s_out_h, int64_t v_s_out_d,
     int64_t v_s_sf_bz, int64_t v_s_sf_h, int64_t v_s_sf_d, int d_og,
-    int q_tiles, int k_tiles, int q_heads, int kv_heads) {
+    int q_tiles, int k_tiles, int q_heads, int kv_heads,
+    const T* __restrict__ km_h_in, T* __restrict__ qkm_out) {
+  static_assert(kHeadDim <= 128 && kHeadDim % 32 == 0,
+                "fp4_quant_fused_qkv_kernel requires D <= 128 and D % 32 == 0");
   using PackedVec = Fp4PackedVec<T>;
   constexpr int kThreadsPerToken = 4;
   constexpr int kVecsPerThread = kHeadDim / 64;
@@ -1071,6 +1068,7 @@ __global__ void fp4_quant_fused_qkv_kernel(
   __shared__ T s_stage[128 * kStageRow];
   __shared__ float s_bias[kHeadDim];
   __shared__ float s_wht[2][kHeadDim];
+  __shared__ float s_qkm[kHeadDim / 32];
 
   const int b = blockIdx.y;
   const int t = blockIdx.x;
@@ -1187,12 +1185,40 @@ __global__ void fp4_quant_fused_qkv_kernel(
       }
       const int cnt = max(0, min(128, q_num_tokens - tb * 128));
       qm_d = cnt > 0 ? sum / cnt : 0.f;
-      const long qm_off = (long)b * qm_s_bz + h * qm_s_h + tb * qm_s_m + d;
-      qm_f32[qm_off] = qm_d;
-      qm_h[qm_off] = (T)qm_d;
-      s_wht[0][threadIdx.x] = qm_d;
+      const int64_t qm_off = static_cast<int64_t>(b) * qm_s_bz +
+                             static_cast<int64_t>(h) * qm_s_h +
+                             static_cast<int64_t>(tb) * qm_s_m + d;
+      if (qm_f32 != nullptr)
+        qm_f32[qm_off] = qm_d;
+      const T qm_t = static_cast<T>(qm_d);
+      qm_h[qm_off] = qm_t;
+      s_wht[0][d] = qm_d;
+      if (qkm_out != nullptr) {
+        const int h_kv = h / (q_heads / kv_heads);
+        const T km_t =
+            km_h_in[(static_cast<int64_t>(b) * kv_heads + h_kv) * kHeadDim + d];
+        float prod;
+        if constexpr (std::is_same_v<T, half>) {
+          prod = __half2float(qm_t) * __half2float(km_t);
+        } else {
+          prod = __bfloat162float(qm_t) * __bfloat162float(km_t);
+        }
+#pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1)
+          prod += __shfl_xor_sync(0xffffffffu, prod, mask);
+        if ((d & 31) == 0)
+          s_qkm[d >> 5] = prod;
+      }
     }
     __syncthreads();
+    if (qkm_out != nullptr && threadIdx.x == 0) {
+      float tot = 0.f;
+#pragma unroll
+      for (int w = 0; w < kHeadDim / 32; ++w)
+        tot += s_qkm[w];
+      qkm_out[(static_cast<int64_t>(b) * q_heads + h) * q_tiles + tb] =
+          static_cast<T>(tot);
+    }
     int wht_p = 0;  // s_wht ping-pong bank after the WHT loop below
     if constexpr (kHadamard) {
       // Full kHeadDim-point WHT over qm (ping-pong smem butterfly); the
@@ -1219,8 +1245,11 @@ __global__ void fp4_quant_fused_qkv_kernel(
         // The main kernel's lse correction needs qm_rot (the rotated mean,
         // same layout as qm); emit it here instead of a separate launch.
         bias = s_wht[wht_p][threadIdx.x] * rsqrtf((float)kHeadDim);
-        qm_rot_out[(long)b * qm_s_bz + h * qm_s_h + tb * qm_s_m + threadIdx.x] =
-            bias;
+        if (qm_rot_out != nullptr) {
+          qm_rot_out[static_cast<int64_t>(b) * qm_s_bz +
+                     static_cast<int64_t>(h) * qm_s_h +
+                     static_cast<int64_t>(tb) * qm_s_m + threadIdx.x] = bias;
+        }
       }
       s_bias[threadIdx.x] = bias;
     }
@@ -1557,97 +1586,152 @@ __global__ void fp4_quant_fused_qkv_kernel(
   }
 }
 
+struct Fp4QuantQkvFusedArgs {
+  at::ScalarType dtype = at::kBFloat16;
+  const void* q_in = nullptr;
+  uint8_t* q_out = nullptr;
+  uint8_t* q_sf = nullptr;
+  float* qm_f32 = nullptr;
+  void* qm_h = nullptr;
+  float* qm_rot = nullptr;
+  const void* km_h = nullptr;
+  void* qkm_out = nullptr;
+  const float* km = nullptr;
+  const void* k_in = nullptr;
+  uint8_t* k_out = nullptr;
+  uint8_t* k_sf = nullptr;
+  const float* vm = nullptr;
+  const void* v_in = nullptr;
+  uint8_t* v_out = nullptr;
+  uint8_t* v_sf = nullptr;
+  int Nb = 0;
+  int Nh = 0;
+  int Nh_kv = 0;
+  int Nq = 0;
+  int Nkv = 0;
+  int d_og = 0;
+  int64_t q_s_b = 0;
+  int64_t q_s_h = 0;
+  int64_t q_s_n = 0;
+  int64_t k_s_b = 0;
+  int64_t k_s_h = 0;
+  int64_t k_s_n = 0;
+  int64_t v_s_b = 0;
+  int64_t v_s_h = 0;
+  int64_t v_s_n = 0;
+  int64_t q_pad = 0;
+  int64_t kv_pad = 0;
+  bool hadamard = false;
+  bool pv_mxfp8 = false;
+  cudaStream_t stream = nullptr;
+};
+
 namespace detail {
 
 template <typename T, int kHeadDim, bool kHadamard, bool kPvMxfp8>
-void launch_fp4_quant_qkv_fused_t(
-    const torch::Tensor& q_in, torch::Tensor& q_out, torch::Tensor& q_sf,
-    torch::Tensor& qm_f32, torch::Tensor& qm_h, torch::Tensor& qm_rot,
-    const torch::Tensor& km, const torch::Tensor& k_in, torch::Tensor& k_out,
-    torch::Tensor& k_sf, const torch::Tensor& vm, const torch::Tensor& v_in,
-    torch::Tensor& v_out, torch::Tensor& v_sf, int64_t q_pad, int64_t kv_pad) {
-  const int q_tiles = static_cast<int>((q_pad + 127) / 128);
-  const int k_tiles = static_cast<int>((kv_pad + 127) / 128);
-  const int q_heads = static_cast<int>(q_in.size(2));
-  const int kv_heads = static_cast<int>(k_in.size(2));
-  const int d_og = static_cast<int>(q_in.size(3));
-  auto stream = at::cuda::getCurrentCUDAStream();
+void launch_fp4_quant_qkv_fused_t(const Fp4QuantQkvFusedArgs& a) {
+  const int64_t q_tiles_64 = a.q_pad / 128;
+  const int64_t k_tiles_64 = a.kv_pad / 128;
+  const int64_t grid_x = static_cast<int64_t>(a.Nh) * q_tiles_64 +
+                         static_cast<int64_t>(a.Nh_kv) * k_tiles_64 * 2;
+  if (grid_x == 0 || a.Nb == 0)
+    return;
+  TORCH_CHECK(grid_x <= std::numeric_limits<int>::max() && a.Nb <= 65535,
+              "ffpa_attn: fp4 fused quantize grid overflow");
+  TORCH_CHECK(a.q_in != nullptr && a.q_out != nullptr && a.q_sf != nullptr &&
+                  a.qm_h != nullptr && a.km != nullptr && a.k_in != nullptr &&
+                  a.k_out != nullptr && a.k_sf != nullptr &&
+                  a.v_in != nullptr && a.v_out != nullptr && a.v_sf != nullptr,
+              "ffpa_attn: fp4 fused quantize null buffer pointer");
+  const int q_tiles = static_cast<int>(q_tiles_64);
+  const int k_tiles = static_cast<int>(k_tiles_64);
+  const int64_t q_s_out_seq = kHeadDim / 2;
+  const int64_t q_s_out_h = a.q_pad * q_s_out_seq;
+  const int64_t q_s_out_bz = static_cast<int64_t>(a.Nh) * q_s_out_h;
+  const int64_t q_s_sf_seq = kHeadDim / 16;
+  const int64_t q_s_sf_h = a.q_pad * q_s_sf_seq;
+  const int64_t q_s_sf_bz = static_cast<int64_t>(a.Nh) * q_s_sf_h;
+  const int64_t qm_s_m = kHeadDim;
+  const int64_t qm_s_h = static_cast<int64_t>(q_tiles) * kHeadDim;
+  const int64_t qm_s_bz = static_cast<int64_t>(a.Nh) * qm_s_h;
+  const int64_t km_s_h = kHeadDim;
+  const int64_t km_s_b = static_cast<int64_t>(a.Nh_kv) * kHeadDim;
+  const int64_t k_s_out_seq = kHeadDim / 2;
+  const int64_t k_s_out_h = a.kv_pad * k_s_out_seq;
+  const int64_t k_s_out_bz = static_cast<int64_t>(a.Nh_kv) * k_s_out_h;
+  const int64_t k_s_sf_seq = kHeadDim / 16;
+  const int64_t k_s_sf_h = a.kv_pad * k_s_sf_seq;
+  const int64_t k_s_sf_bz = static_cast<int64_t>(a.Nh_kv) * k_s_sf_h;
+  const int64_t vm_s_h = a.vm ? static_cast<int64_t>(kHeadDim) : 0;
+  const int64_t vm_s_b = a.vm ? static_cast<int64_t>(a.Nh_kv) * kHeadDim : 0;
+  const int64_t v_s_out_d = a.kv_pad / (kPvMxfp8 ? 1 : 2);
+  const int64_t v_s_out_h = static_cast<int64_t>(kHeadDim) * v_s_out_d;
+  const int64_t v_s_out_bz = static_cast<int64_t>(a.Nh_kv) * v_s_out_h;
+  const int64_t v_s_sf_d = a.kv_pad / (kPvMxfp8 ? 32 : 16);
+  const int64_t v_s_sf_h = static_cast<int64_t>(kHeadDim) * v_s_sf_d;
+  const int64_t v_s_sf_bz = static_cast<int64_t>(a.Nh_kv) * v_s_sf_h;
   dim3 block(512, 1, 1);
-  dim3 grid(q_heads * q_tiles + kv_heads * k_tiles * 2,
-            static_cast<unsigned>(q_in.size(0)));
+  dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(a.Nb));
   fp4_quant_fused_qkv_kernel<T, kHeadDim, kHadamard, kPvMxfp8>
-      <<<grid, block, 0, stream>>>(
-          reinterpret_cast<const T*>(q_in.data_ptr()),
-          q_out.data_ptr<uint8_t>(), q_sf.data_ptr<uint8_t>(),
-          qm_f32.data_ptr<float>(), reinterpret_cast<T*>(qm_h.data_ptr()),
-          kHadamard ? qm_rot.data_ptr<float>()
-                    : qm_f32.data_ptr<float>(),  // placeholder when unused
-          static_cast<int>(q_in.size(1)), q_in.stride(0), q_in.stride(2),
-          q_in.stride(1), q_out.stride(0), q_out.stride(1), q_out.stride(2),
-          q_sf.stride(0), q_sf.stride(1), q_sf.stride(2), qm_f32.stride(0),
-          qm_f32.stride(1), qm_f32.stride(2), km.data_ptr<float>(),
-          km.stride(0), km.stride(1),
-          reinterpret_cast<const T*>(k_in.data_ptr()),
-          k_out.data_ptr<uint8_t>(), k_sf.data_ptr<uint8_t>(),
-          static_cast<int>(k_in.size(1)), k_in.stride(0), k_in.stride(2),
-          k_in.stride(1), k_out.stride(0), k_out.stride(1), k_out.stride(2),
-          k_sf.stride(0), k_sf.stride(1), k_sf.stride(2),
-          vm.defined() ? vm.data_ptr<float>() : nullptr,
-          vm.defined() ? static_cast<int>(vm.size(0) * vm.size(1)) : 0,
-          vm.defined() ? static_cast<int>(vm.size(2)) : 0,
-          reinterpret_cast<const T*>(v_in.data_ptr()),
-          v_out.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>(),
-          static_cast<int>(v_in.size(1)), v_in.stride(0), v_in.stride(2),
-          v_in.stride(1), v_out.stride(0), v_out.stride(1), v_out.stride(2),
-          v_sf.stride(0), v_sf.stride(1), v_sf.stride(2), d_og, q_tiles,
-          k_tiles, q_heads, kv_heads);
+      <<<grid, block, 0, a.stream>>>(
+          reinterpret_cast<const T*>(a.q_in), a.q_out, a.q_sf, a.qm_f32,
+          reinterpret_cast<T*>(a.qm_h), kHadamard ? a.qm_rot : nullptr, a.Nq,
+          a.q_s_b, a.q_s_h, a.q_s_n, q_s_out_bz, q_s_out_h, q_s_out_seq,
+          q_s_sf_bz, q_s_sf_h, q_s_sf_seq, qm_s_bz, qm_s_h, qm_s_m, a.km,
+          km_s_b, km_s_h, reinterpret_cast<const T*>(a.k_in), a.k_out, a.k_sf,
+          a.Nkv, a.k_s_b, a.k_s_h, a.k_s_n, k_s_out_bz, k_s_out_h, k_s_out_seq,
+          k_s_sf_bz, k_s_sf_h, k_s_sf_seq, a.vm, vm_s_b, vm_s_h,
+          reinterpret_cast<const T*>(a.v_in), a.v_out, a.v_sf, a.Nkv, a.v_s_b,
+          a.v_s_h, a.v_s_n, v_s_out_bz, v_s_out_h, v_s_out_d, v_s_sf_bz,
+          v_s_sf_h, v_s_sf_d, a.d_og, q_tiles, k_tiles, a.Nh, a.Nh_kv,
+          reinterpret_cast<const T*>(a.km_h), reinterpret_cast<T*>(a.qkm_out));
 }
 
 }  // namespace detail
 
-// Single-launch Q/K/V fp4 quantize with the fused q_mean. km is the
-// quantize bias for the K segment (km_f32, or km_rot under hadamard); vm
-// is optional (fp4_smooth_v). qm_h receives the in-dtype copy of qm so the
-// separate qm cast disappears. hadamard/pv_mxfp8 pick the kernel template.
+// Single-launch Q/K/V fp4 quantize with fused q_mean and qkm = dot(qm_h, km_h).
+// Consumes Q/K/V directly via their (B,H,N,D) strides and writes into
+// contiguous arena scratch pointers (eliminating transpose views and host
+// torch::matmul).
 template <int kHeadDim>
-inline void launch_fp4_quant_qkv_fused_sm120(
-    const torch::Tensor& q_in, torch::Tensor& q_out, torch::Tensor& q_sf,
-    torch::Tensor& qm_f32, torch::Tensor& qm_h, torch::Tensor& qm_rot,
-    const torch::Tensor& km, const torch::Tensor& k_in, torch::Tensor& k_out,
-    torch::Tensor& k_sf, const torch::Tensor& vm, const torch::Tensor& v_in,
-    torch::Tensor& v_out, torch::Tensor& v_sf, int64_t q_pad, int64_t kv_pad,
-    bool hadamard, bool pv_mxfp8) {
-  static_assert(kHeadDim <= 128, "fused QKV quantize requires D <= 128");
-#define FFPA_FUSED_QKV_CALL(T, HD, MM)                                    \
-  detail::launch_fp4_quant_qkv_fused_t<T, kHeadDim, HD, MM>(              \
-      q_in, q_out, q_sf, qm_f32, qm_h, qm_rot, km, k_in, k_out, k_sf, vm, \
-      v_in, v_out, v_sf, q_pad, kv_pad)
-  if (q_in.scalar_type() == at::kHalf) {
-    if (hadamard) {
-      if (pv_mxfp8)
-        FFPA_FUSED_QKV_CALL(half, true, true);
+inline void launch_fp4_quant_qkv_fused_sm120(const Fp4QuantQkvFusedArgs& a) {
+  static_assert(kHeadDim <= 128 && kHeadDim % 64 == 0,
+                "fused QKV quantize requires 64-multiple D <= 128");
+  TORCH_CHECK(a.Nb >= 0 && a.Nh > 0 && a.Nh_kv > 0 && a.Nh % a.Nh_kv == 0,
+              "ffpa_attn: fp4 fused quantize invalid batch/head dimensions");
+  TORCH_CHECK(a.Nq >= 0 && a.Nkv >= 0 && a.q_pad >= a.Nq && a.kv_pad >= a.Nkv &&
+                  a.q_pad % 128 == 0 && a.kv_pad % 128 == 0,
+              "ffpa_attn: fp4 fused quantize requires 128-aligned pads >= N");
+  TORCH_CHECK(
+      a.d_og > 0 && a.d_og % 8 == 0 && a.d_og <= kHeadDim,
+      "ffpa_attn: fp4 fused quantize requires d_og % 8 == 0 and <= ", kHeadDim);
+  TORCH_CHECK(a.dtype == at::kHalf || a.dtype == at::kBFloat16,
+              "ffpa_attn: fp4 fused quantize requires fp16 or bf16");
+  TORCH_CHECK(
+      a.qkm_out == nullptr || a.km_h != nullptr,
+      "ffpa_attn: fp4 fused quantize requires km_h when qkm_out is set");
+  const auto run = [&](auto type_tag) {
+    using T = decltype(type_tag);
+    const auto call = [&](auto hd_c, auto mm_c) {
+      detail::launch_fp4_quant_qkv_fused_t<T, kHeadDim, decltype(hd_c)::value,
+                                           decltype(mm_c)::value>(a);
+    };
+    if (a.hadamard) {
+      if (a.pv_mxfp8)
+        call(std::true_type{}, std::true_type{});
       else
-        FFPA_FUSED_QKV_CALL(half, true, false);
+        call(std::true_type{}, std::false_type{});
     } else {
-      if (pv_mxfp8)
-        FFPA_FUSED_QKV_CALL(half, false, true);
+      if (a.pv_mxfp8)
+        call(std::false_type{}, std::true_type{});
       else
-        FFPA_FUSED_QKV_CALL(half, false, false);
+        call(std::false_type{}, std::false_type{});
     }
-  } else {
-    if (hadamard) {
-      if (pv_mxfp8)
-        FFPA_FUSED_QKV_CALL(__nv_bfloat16, true, true);
-      else
-        FFPA_FUSED_QKV_CALL(__nv_bfloat16, true, false);
-    } else {
-      if (pv_mxfp8)
-        FFPA_FUSED_QKV_CALL(__nv_bfloat16, false, true);
-      else
-        FFPA_FUSED_QKV_CALL(__nv_bfloat16, false, false);
-    }
-  }
-#undef FFPA_FUSED_QKV_CALL
+  };
+  if (a.dtype == at::kHalf)
+    run(half{});
+  else
+    run(__nv_bfloat16{});
 }
 
 }  // namespace ffpa_fp4
