@@ -22,7 +22,7 @@ The package name is `ffpa_attn.cute`, but the public backend string remains
 
 Both APIs route into this package through architecture-aware wrappers defined in
 `__init__.py`. Routing is three-way (see the architecture table below): the
-dedicated SM100 path at compute capability exactly 10.0 with
+dedicated SM100 path at compute capability 10.0 or 10.3 with
 `head_dim == head_dim_v == 512`; the SM90 specialised kernels when
 `320 <= head_dim <= 512` on Hopper; and otherwise the generic SM80 Split-D
 implementation.
@@ -224,7 +224,7 @@ functions are the stable internal contract for this package.
 | **Dropout** | `dropout_p == 0.0` only. |
 | **Varlen extras** | `seqused_k`, `block_table`, `num_splits`, `window_size`, `alibi_slopes`, `softcap`, `score_mod`, `aux_tensors`, `sink`, `attention_mask`, and `block_mask` are rejected. |
 | **GQA / MQA** | Supported when head-count divisibility rules are satisfied. |
-| **`grad_kv_storage_dtype`** | Generic SM80 backward only. It widens the dK/dV *output buffer* because that path is the only one accumulating across tiles through HBM, where a bf16 round trip per partial loses bits. The SM90 and SM100 specialised backwards accumulate in registers and TMEM respectively and convert once in the epilogue, so their kernels only ever store the activation dtype — the SM100 dV kernel rejects an fp32 destination outright. At D512 it therefore raises `NotImplementedError` on `sm90` and, since the dedicated Blackwell backward landed, on `sm100a` too. Rejected rather than accepted-and-ignored. |
+| **`grad_kv_storage_dtype`** | Generic SM80 backward only. It widens the dK/dV *output buffer* because that path is the only one accumulating across tiles through HBM, where a bf16 round trip per partial loses bits. The SM90 and SM100 specialised backwards accumulate in registers and TMEM respectively and convert once in the epilogue, so their kernels only ever store the activation dtype — the SM100 dV kernel rejects an fp32 destination outright. At D512 it therefore raises `NotImplementedError` on `sm90` and, since the dedicated Blackwell backward landed, on `sm100a`/`sm103a` too. Rejected rather than accepted-and-ignored. |
 
 Any ineligible call surfaces `NotImplementedError`, `TypeError`, or
 `ValueError`; there is no silent feature fallback inside this package.

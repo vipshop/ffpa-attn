@@ -8,7 +8,7 @@ point, [`ffpa_attn_func`](../../api/ffpa_attn.md):
 | SDPA | <span style="white-space:nowrap">`SDPABackend`</span> | ✔ (PyTorch native) | ✔ | all devices |
 | CUDA | [<span style="white-space:nowrap">`CUDABackend`</span>](cuda.md) | ✔ | ✖ | fp16/bf16 + FP8/FP4 C++ kernels |
 | Triton | [<span style="white-space:nowrap">`TritonBackend`</span>](triton.md) | ✔ | ✔ | NVIDIA sm_80+ and AMD ROCm |
-| CuTe-DSL | [<span style="white-space:nowrap">`CuTeDSLBackend`</span>](cutedsl.md) | ✔ | ✔ | sm_80 (generic), sm_90a, sm_100a |
+| CuTe-DSL | [<span style="white-space:nowrap">`CuTeDSLBackend`</span>](cutedsl.md) | ✔ | ✔ | sm_80 (generic), sm_90a, sm_100a, sm_103a |
 
 ## Choosing a backend
 
@@ -18,7 +18,7 @@ from ffpa_attn import ffpa_attn_func, CUDABackend, TritonBackend, CuTeDSLBackend
 # FlashAttention-style training shape (D=512, needs backward): Triton default.
 o = ffpa_attn_func(q, k, v)
 
-# Large-D SM90/SM100 dense training: CuTe-DSL (D=512), see cutedsl.md.
+# Large-D SM90/SM100/SM103 dense training: CuTe-DSL (D=512), see cutedsl.md.
 o = ffpa_attn_func(q, k, v, backend=CuTeDSLBackend())
 
 # Forward-only inference with the C++ CUDA kernels (fp16/bf16 or FP8/FP4).
@@ -44,7 +44,7 @@ e.g. the CUDA forward kernels with a Triton backward.
 | Triton | sm>=80, ROCm | ✔ | ✔ | fp16/bf16 | 320~1024 | ✔ | ✔ | ✔ (bias grad ✔) | ✔ | ✖ | ✖ | ✔ |
 | CuTe-DSL | sm>=80 | ✔ | ✔ | fp16/bf16 | 320~1024 | ✔ | ✔ | ✖ | ✖ | ✔ | ✖ | ✖ |
 | CuTe-DSL | sm_90a | ✔ | ✔ | fp16/bf16 | 320~512 | ✔ | ✔ | ✖ | ✖ | ✔ | ✖ | ✖ |
-| CuTe-DSL | sm_100a | ✔ | ✔ | fp16/bf16 | 512 | ✔ | ✔ | ✖ | ✖ | ✔ | ✖ | ✖ |
+| CuTe-DSL | sm_100a, sm_103a | ✔ | ✔ | fp16/bf16 | 512 | ✔ | ✔ | ✖ | ✖ | ✔ | ✖ | ✖ |
 
 </div>
 
@@ -88,7 +88,7 @@ tests to assert the backend kernels instead of the fallback.
 - [Triton Backend](triton.md) — `TritonBackend`: the default
   forward + backward backend, autotune and persistent tuned configs.
 - [CuTe-DSL Backend](cutedsl.md) — `CuTeDSLBackend`: Python CuTe kernels
-  for sm_80/sm_90a/sm_100a, including the `tcgen05` 2-CTA D=512 path and
+  for sm_80/sm_90a/sm_100a/sm_103a, including the `tcgen05` 2-CTA D=512 path and
   the varlen (packed THD) API.
 - [FP8 / FP4 Attention](../quantized.md) — quantized attention usage,
   knobs and precision notes for the CUDA backend.

@@ -2,7 +2,7 @@
 
 `CuTeDSLBackend` is FFPA's Python [CUTLASS CuTe DSL](https://github.com/NVIDIA/cutlass/tree/main/python/CuTeDSL)
 implementation (`src/ffpa_attn/cute`). It provides forward + backward for
-large-headdim attention on sm_80 / sm_90a / sm_100a, including the
+large-headdim attention on sm_80 / sm_90a / sm_100a / sm_103a, including the
 dedicated Blackwell `tcgen05` 2-CTA D=512 path, and it is the only backend
 with a varlen (packed THD) API.
 
@@ -127,6 +127,6 @@ python -m ffpa_attn.bench --fwd-backend cutedsl --bwd-backend cutedsl
 ```
 
 Applicable device/shape combos: dense `320 < D <= 512` on sm90, dense
-`D == 512` on sm100, varlen on supported SM8x/SM90/SM100 shapes. Measured
-H200 / B200 numbers (up to **535** / **1517** TFLOPS forward) are in
+`D == 512` on sm100/sm103, varlen on supported SM8x/SM90/SM100/SM103 shapes.
+Measured H200 / B200 numbers (up to **535** / **1517** TFLOPS forward) are in
 [Bench](../../bench/README.md#more-benchmark).

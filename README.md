@@ -179,7 +179,7 @@ FFPA supports multiple backends for the forward and backward pass, including: [`
 |Triton|sm>=80|✔|✔|320~1024|✔|**1.5x~5x**|sm>=80|
 |CuTe-DSL|sm>=80|✔|✔|320~1024|✖️|**1.5x~2x**|sm_80~89,120{a,f}|
 |CuTe-DSL|sm_90a|✔|✔|320~512|✖️|**3x~6x**|sm_90a|
-|CuTe-DSL|sm_100a|✔|✔|512|✖️|**6x~15x**|sm_100a|
+|CuTe-DSL|sm_100a,sm_103a|✔|✔|512|✖️|**6x~15x**|sm_100a,sm_103a|
 
 </div>
 
