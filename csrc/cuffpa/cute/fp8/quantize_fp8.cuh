@@ -687,8 +687,10 @@ void launch_quantize_fp8_vt_perchannel_sm120(
   constexpr int kVtSmemBytes = kBc * (kDChunk + 16);
   dim3 grid_q((Nkv + kBc - 1) / kBc, B * Nh_kv);
   const auto launch_vt = [&](auto kernel) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kVtSmemBytes);
+    if constexpr (kVtSmemBytes > 48 * 1024) {
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           kVtSmemBytes);
+    }
     kernel<<<grid_q, 128, kVtSmemBytes, stream>>>(v_ptr, vt8, v_scale,
                                                   kSmoothV ? vm : nullptr, Nkv,
                                                   Nh_kv, Nkv_pad, D_og, *Lkv);
@@ -939,8 +941,10 @@ void launch_quantize_fp8_perthread_qk_sm120(
     constexpr int kVtSmemBytes = kBc * (kDChunk + 16);
     dim3 grid((Nkv + kBc - 1) / kBc, B * Nh_kv);
     const auto launch_vt = [&](auto vk) {
-      cudaFuncSetAttribute(vk, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kVtSmemBytes);
+      if constexpr (kVtSmemBytes > 48 * 1024) {
+        cudaFuncSetAttribute(vk, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kVtSmemBytes);
+      }
       vk<<<grid, 128, kVtSmemBytes, stream>>>(v_ptr, vt8, v_scale, Nkv, Nh_kv,
                                               Nkv_pad, D_og, Lv_);
     };
@@ -989,8 +993,11 @@ void launch_quantize_fp8_sm120(const Element* q_ptr, const Element* k_ptr,
     if (Nq == Nkv && Nh == Nh_kv) {
       dim3 grid((Nq + kBr - 1) / kBr, B * Nh, skip_vt ? 2 : 3);
       const auto launch_fused = [&](auto kernel) {
-        cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kVtSmemBytes);
+        if constexpr (kVtSmemBytes > 48 * 1024) {
+          cudaFuncSetAttribute(kernel,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               kVtSmemBytes);
+        }
         kernel<<<grid, kThreads, kVtSmemBytes, stream>>>(
             q_ptr, k_ptr, v_ptr, reinterpret_cast<QKOut*>(q8),
             reinterpret_cast<QKOut*>(k8), vt8, q_scale, k_scale, v_scale, Nq,
@@ -1022,8 +1029,10 @@ void launch_quantize_fp8_sm120(const Element* q_ptr, const Element* k_ptr,
   if (!skip_vt) {
     dim3 grid_kv((Nkv + kBc - 1) / kBc, B * Nh_kv);
     const auto launch_vt = [&](auto kernel) {
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kVtSmemBytes);
+      if constexpr (kVtSmemBytes > 48 * 1024) {
+        cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kVtSmemBytes);
+      }
       kernel<<<grid_kv, kThreads, kVtSmemBytes, stream>>>(
           v_ptr, vt8, v_scale, Nkv, Nh_kv, Nkv_pad, D_og, Lv_);
     };

@@ -166,31 +166,24 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // quantize) lives in cute/fp8/prepare_inputs.cuh, instantiated once per
   // (dtype, D, kQKInt8) in the generated preprocess TU; the extern
   // template declarations come from generated/fwd_cute_fp8_preprocess.cuh.
+  const bool need_lse = softmax_lse.numel() > 0;
   const ffpa_fp8::Fp8QuantizedInputs qi =
       ffpa_fp8::prepare_fp8_inputs<kDataType, kBr, kBc, kHeadDim, kQKInt8>(
           Q, K, V, Lq, Lkv, Lv, Nb, Nh, Nh_kv, Nq, Nkv, n_rb_q, n_rb_kv,
           Nkv_pad, D_og, fp8_smooth_k, qk_per_thread, v_per_channel,
-          v_smooth_mean, v_r, reorg_free, stream);
-  const torch::Tensor& q8 = qi.q8;
-  const torch::Tensor& k8 = qi.k8;
-  const torch::Tensor& vt8 = qi.vt8;
-  const torch::Tensor& q_scale = qi.q_scale;
-  const torch::Tensor& k_scale = qi.k_scale;
-  const torch::Tensor& v_scale = qi.v_scale;
+          v_smooth_mean, v_r, reorg_free, stream, need_lse);
   const float* km_f32_ptr = qi.km_f32_ptr;
   const float* vm_kernel = qi.vm_kernel;
 
   const int total_q_rows = Nb * Nh * Nq;
   const int total_kv_rows = Nb * Nh_kv * Nkv;
 
-  auto gQ =
-      make_tensor(make_gmem_ptr(reinterpret_cast<ElementQK*>(q8.data_ptr())),
-                  make_shape(total_q_rows, Int<kHeadDim>{}),
-                  make_stride(Int<kHeadDim>{}, _1{}));
-  auto gK =
-      make_tensor(make_gmem_ptr(reinterpret_cast<ElementQK*>(k8.data_ptr())),
-                  make_shape(total_kv_rows, Int<kHeadDim>{}),
-                  make_stride(Int<kHeadDim>{}, _1{}));
+  auto gQ = make_tensor(make_gmem_ptr(reinterpret_cast<ElementQK*>(qi.q8_ptr)),
+                        make_shape(total_q_rows, Int<kHeadDim>{}),
+                        make_stride(Int<kHeadDim>{}, _1{}));
+  auto gK = make_tensor(make_gmem_ptr(reinterpret_cast<ElementQK*>(qi.k8_ptr)),
+                        make_shape(total_kv_rows, Int<kHeadDim>{}),
+                        make_stride(Int<kHeadDim>{}, _1{}));
 
   auto tma_q = make_tma_copy(SM90_TMA_LOAD{}, gQ, SmemLayoutQ{},
                              Shape<Int<kBr>, Int<kQKDChunk>>{}, _1{});
@@ -198,9 +191,9 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
                              Shape<Int<kBc>, Int<kQKDChunk>>{}, _1{});
   // V^T: flat [B*Nh_kv*D, Nkv] with 16B-aligned row stride Nkv_pad; the
   // kernel offsets rows by the KV head's D plane via domain_offset.
-  auto mV = make_tensor(
-      make_gmem_ptr(reinterpret_cast<Element*>(vt8.data_ptr())),
-      make_shape(Nb * Nh_kv * kHeadDim, Nkv), make_stride(Nkv_pad, Int<1>{}));
+  auto mV = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(qi.vt8_ptr)),
+                        make_shape(Nb * Nh_kv * kHeadDim, Nkv),
+                        make_stride(Nkv_pad, Int<1>{}));
   auto tma_v = make_tma_copy(SM90_TMA_LOAD{}, mV, SmemLayoutV{},
                              Shape<Int<kVDChunk>, Int<kBc>>{}, _1{});
 
@@ -228,9 +221,8 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // family (D=320: 59.2 vs 50.9ms for mode 2) so it is never selected;
   // mode 2 is demoted to 0 for D>=512 (pipeline-starvation analysis in
   // fp8_split_d_bias_plan).
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int dev_id = Q.get_device();
+  const int max_smem_optin = ffpa::ffpa_get_device_info(dev_id).max_smem_optin;
   // Static smem (barrier arrays, <= 144B incl. the bias pair) is invisible
   // to the dynamic budget: reserve 256B so the attribute set cannot land
   // past the true ceiling (fp4 persist_d D=256 lesson).
@@ -250,7 +242,7 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
               "ffpa_attn: fp8 split_d D=", kHeadDim,
               " variant tag mismatch (wrapper dispatch vs plan)");
   const int bias_stages = (bias_plan.mode == 2) ? 2 : 1;
-  const auto make_tma_bias = [&](auto b4_c) {
+  [[maybe_unused]] const auto make_tma_bias = [&](auto b4_c) {
     constexpr int kBias4B = decltype(b4_c)::value;
     constexpr int bias_cols = kBc * (kBias4B ? 2 : 1);
     // Row-broadcast plane is the real [m_total, Nkv]; every demoted/dummy
@@ -272,9 +264,19 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
     auto sB = Layout<Shape<_1, Int<bias_cols>>, Stride<Int<bias_cols>, _1>>{};
     return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
   };
-  auto tma_bias_r16 = make_tma_bias(std::integral_constant<int, 0>{});
-  [[maybe_unused]] auto tma_bias_r32 =
-      make_tma_bias(std::integral_constant<int, 1>{});
+  // NOTES: CUtensorMap is a device-independent 64B host POD struct (no CUDA
+  // handle/allocation), so caching the dummy descriptor once avoids 2x
+  // cuTensorMapEncodeTiled per bias-free forward and is CUDA-Graph safe.
+  [[maybe_unused]] const auto get_dummy_tma_bias_r16 = []() -> const auto& {
+    static const auto kDummy = [] {
+      auto gB = make_tensor(make_gmem_ptr(&kBiasDummyAnchor),
+                            make_shape(int64_t{1}, int64_t{kBc}),
+                            make_stride(int64_t{kBc}, _1{}));
+      auto sB = Layout<Shape<_1, Int<kBc>>, Stride<Int<kBc>, _1>>{};
+      return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
+    }();
+    return kDummy;
+  };
   // Mode 3 pads the resident bytes to a whole kBc tile: tail tiles'
   // unclamped injection reads stay in-allocation (pad zero-filled by the
   // resident load).
@@ -287,8 +289,7 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
               "ffpa_attn: fp8 split_d D=", kHeadDim, " needs ", kSmemBytesBias,
               "B smem, device opt-in allows ", dyn_limit,
               " (static reserved 256B)");
-  float* softmax_lse_ptr =
-      softmax_lse.numel() > 0 ? softmax_lse.data_ptr<float>() : nullptr;
+  float* softmax_lse_ptr = need_lse ? softmax_lse.data_ptr<float>() : nullptr;
   auto O_ptr = reinterpret_cast<ElementO*>(O.data_ptr());
 
   const dim3 block(Traits::kNumThreads, 1, 1);
@@ -301,25 +302,23 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   using TmaK = decltype(tma_k);
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
-  auto launch_kernel = [&](auto kernel, auto tma_bias_sel_arg) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytesBias);
+  auto launch_kernel = [&](auto kernel, const auto& tma_bias_sel_arg) {
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytesBias, dev_id);
     kernel<<<grid, block, kSmemBytesBias, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel_arg, O_ptr, softmax_lse_ptr,
-        q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),
-        v_scale.data_ptr<float>(), Nq, Nkv, Nh, Nh_kv, scale, Tc, causal,
-        total_q_rows, total_kv_rows, n_rb_q, n_rb_kv, q_start_row, km_f32_ptr,
-        vm_kernel, nhd_out, bias.ptr, bias.dtype, bias.stride_b, bias.stride_h,
-        bias.stride_m, bias.stride_n,
+        qi.q_scale_ptr, qi.k_scale_ptr, qi.v_scale_ptr, Nq, Nkv, Nh, Nh_kv,
+        scale, Tc, causal, total_q_rows, total_kv_rows, n_rb_q, n_rb_kv,
+        q_start_row, km_f32_ptr, vm_kernel, nhd_out, bias.ptr, bias.dtype,
+        bias.stride_b, bias.stride_h, bias.stride_m, bias.stride_n,
         bias_plan.mode != 0 ? bias_plan.m_total : (long long)1);
   };
   // kHasAttnBias/kBiasMode are template parameters, so the variant table
   // below is instantiated once per compile-time tag (runtime plan -> tag).
   // The 8 config axes (qk_per_thread x v_per_channel x pv_acc_f16) select
   // the bools; the bias axis selects the tile mode x dtype.
-  const auto launch_with = [&](auto bias_tag, auto tma_bias_sel, auto mode_c,
-                               auto b4_c) {
-    using TmaBiasSel = decltype(tma_bias_sel);
+  const auto launch_with = [&](auto bias_tag, const auto& tma_bias_sel,
+                               auto mode_c, auto b4_c) {
+    using TmaBiasSel = std::decay_t<decltype(tma_bias_sel)>;
     const auto kernel_of = [&](auto qk_pt, auto v_pc, auto pv_f16) {
       return ffpa_fp8::split_d_fwd_cute_fp8_sm120<
           Traits, ElementO, TmaQ, TmaK, TmaV, TmaO, TmaBiasSel,
@@ -355,20 +354,17 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // D>=512 never instantiates the mode-2 variants (fp8_split_d_bias_plan
   // demotes mode 2 to 0 there; env.py mirrors this in the variant TU set).
   if constexpr (kBiasOn == 0) {
-    launch_with(std::integral_constant<int, 0>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 0>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   } else if constexpr (kBiasPlanMode == 2) {
-    if constexpr (kBias4BytesPerElem == 1)
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r32,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 1>{});
-    else
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    launch_with(std::integral_constant<int, 1>{},
+                make_tma_bias(std::integral_constant<int, kB4>{}),
+                std::integral_constant<int, 2>{},
+                std::integral_constant<int, kB4>{});
   } else {
-    launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 1>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   }
