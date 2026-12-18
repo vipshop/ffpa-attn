@@ -12,6 +12,7 @@
 #include <optional>
 #include <type_traits>
 #include "../common.cuh"
+#include "device_info.h"
 #include "layout.cuh"
 // Unqualified ffpa names below (utils::div_ceil, ffpa_fp8::...) relied on
 // native/launch.cuh's global `using namespace ffpa;` arriving first in the
@@ -188,13 +189,16 @@ static inline FfpaBiasTilePlan ffpa_bias_tile_plan_of(
 // query heads sharing a KV head stay in the same section, and (3) batches stay
 // outermost so cross-batch KV traffic never thrashes L2 across mblocks.
 static inline int ffpa_causal_lpt_heads_per_sec(int Nh, int Nh_kv,
-                                                long long kv_head_bytes) {
+                                                long long kv_head_bytes,
+                                                int device = -1) {
   const int group_size = Nh / Nh_kv;
-  auto* prop = at::cuda::getCurrentDeviceProperties();
+  if (device < 0)
+    device = c10::cuda::current_device();
+  const auto& dev_info = ffpa::ffpa_get_device_info(device);
   // Budget half of L2 for the active KV working set, leaving headroom for
   // Q/O/scales so multi-batch and long-N causal keep high L2 hit rate.
-  const long long l2_budget =
-      std::max<long long>(1LL << 20, (long long)prop->l2CacheSize / 2);
+  const long long l2_budget = std::max<long long>(
+      1LL << 20, static_cast<long long>(dev_info.l2_cache_bytes) / 2);
   if (kv_head_bytes <= 0 || (long long)Nh_kv * kv_head_bytes <= l2_budget)
     return Nh;
   const int max_kv_per_sec =

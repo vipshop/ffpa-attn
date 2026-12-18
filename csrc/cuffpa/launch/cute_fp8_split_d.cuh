@@ -228,9 +228,8 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   // family (D=320: 59.2 vs 50.9ms for mode 2) so it is never selected;
   // mode 2 is demoted to 0 for D>=512 (pipeline-starvation analysis in
   // fp8_split_d_bias_plan).
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int dev_id = Q.get_device();
+  const int max_smem_optin = ffpa::ffpa_get_device_info(dev_id).max_smem_optin;
   // Static smem (barrier arrays, <= 144B incl. the bias pair) is invisible
   // to the dynamic budget: reserve 256B so the attribute set cannot land
   // past the true ceiling (fp4 persist_d D=256 lesson).
@@ -302,8 +301,7 @@ void launch_cute_fwd_split_d_fp8_sm120_v(
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
   auto launch_kernel = [&](auto kernel, auto tma_bias_sel_arg) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytesBias);
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytesBias, dev_id);
     kernel<<<grid, block, kSmemBytesBias, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel_arg, O_ptr, softmax_lse_ptr,
         q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),

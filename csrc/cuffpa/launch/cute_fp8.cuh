@@ -30,11 +30,10 @@ void launch_cute_fwd_persist_d_fp8_sm120(
   if constexpr (kHeadDim % 32 == 0 && kHeadDim >= 32 && kHeadDim <= 224) {
     const bool qk_int8 = (fp8_qk_mm_type == 1);
     const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
-    int max_smem_optin = 0;
-    cudaDeviceGetAttribute(&max_smem_optin,
-                           cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                           Q.get_device());
-    const int dyn_limit = max_smem_optin - 256;
+    const int dyn_limit =
+        bias.ptr != nullptr
+            ? ffpa::ffpa_get_device_info(Q.get_device()).max_smem_optin - 256
+            : 0;
     // Runtime dispatch over the variant tags; the plan helper is the same
     // single source the variant body checks against, so a demote-rule drift
     // is a loud TORCH_CHECK, never a silent wrong-kernel launch.
@@ -120,11 +119,10 @@ void launch_cute_fwd_split_d_fp8_sm120(
   if constexpr (kHeadDim >= 192 && kHeadDim <= 1024 && kHeadDim % 64 == 0) {
     const bool qk_int8 = (fp8_qk_mm_type == 1);
     const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
-    int max_smem_optin = 0;
-    cudaDeviceGetAttribute(&max_smem_optin,
-                           cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                           Q.get_device());
-    const int dyn_limit = max_smem_optin - 256;
+    const int dyn_limit =
+        bias.ptr != nullptr
+            ? ffpa::ffpa_get_device_info(Q.get_device()).max_smem_optin - 256
+            : 0;
     // Runtime dispatch over the variant tags (single-source plan, see the
     // persist_d wrapper).
     const auto dispatch_q = [&](auto qk_c) {

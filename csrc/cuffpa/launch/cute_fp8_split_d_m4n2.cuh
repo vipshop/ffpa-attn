@@ -285,6 +285,7 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
       (int)((bias_plan.mode == 3)
                 ? ((long long)(Nkv + kBc - 1) / kBc * kBc) * bias_plan.elem_size
                 : bias_plan.tile_bytes(kBr, kBc, bias_stages));
+  const int dev_id = Q.get_device();
   float* softmax_lse_ptr =
       softmax_lse.numel() > 0 ? softmax_lse.data_ptr<float>() : nullptr;
   auto O_ptr = reinterpret_cast<ElementO*>(O.data_ptr());
@@ -300,8 +301,7 @@ void launch_cute_fwd_split_d_m4n2_fp8_sm120_v(
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
   auto launch_kernel = [&](auto kernel, auto tma_bias_sel) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytes);
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytes, dev_id);
     kernel<<<grid, block, kSmemBytes, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel, O_ptr, softmax_lse_ptr,
         q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),

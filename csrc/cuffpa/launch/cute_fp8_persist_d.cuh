@@ -268,9 +268,8 @@ void launch_cute_fwd_persist_d_fp8_sm120_v(
   // and smem demote to 0) comes from the single-source helper the wrapper
   // dispatch also uses; the tag TORCH_CHECK below fails loudly if the two
   // ever drift apart.
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int dev_id = Q.get_device();
+  const int max_smem_optin = ffpa::ffpa_get_device_info(dev_id).max_smem_optin;
   // Static smem (barrier arrays, ~160B incl. the bias pair) is invisible to
   // the dynamic budget: reserve 256B so the attribute set cannot land past
   // the true ceiling (fp4 persist_d D=256 lesson).
@@ -349,8 +348,7 @@ void launch_cute_fwd_persist_d_fp8_sm120_v(
   using TmaV = decltype(tma_v);
   using TmaO = decltype(tma_o);
   const auto launch_kernel = [&](auto kernel, auto tma_bias_sel_arg) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytesBias);
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytesBias, dev_id);
     kernel<<<grid, block, kSmemBytesBias, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_bias_sel_arg, O_ptr, softmax_lse_ptr,
         q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),

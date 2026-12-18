@@ -136,9 +136,8 @@ void persist_d_fp8_sm89_variant(
           Nkv_pad, D_og, fp8_smooth_k, qk_per_thread, v_per_channel,
           v_smooth_mean, v_r, reorg_free, stream);
 
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int dev_id = Q.get_device();
+  const int max_smem_optin = ffpa::ffpa_get_device_info(dev_id).max_smem_optin;
   const int dyn_limit = max_smem_optin - 256;
   TORCH_CHECK(kSmemBytes <= dyn_limit,
               "ffpa_attn: fp8 sm89 persist_d D=", kHeadDim, " needs ",
@@ -160,8 +159,7 @@ void persist_d_fp8_sm89_variant(
         ffpa_fp8::persist_d_fwd_cute_fp8_sm89<Traits, ElementO, kHasAttnBias,
                                               decltype(qk_pt_c)::value,
                                               decltype(v_pc_c)::value>;
-    cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytes);
+    ffpa::ffpa_set_dynamic_smem_once(k, kSmemBytes, dev_id);
     k<<<grid, block, kSmemBytes, stream>>>(
         reinterpret_cast<ElementQK*>(qi.q8.data_ptr()),
         reinterpret_cast<ElementQK*>(qi.k8.data_ptr()),
