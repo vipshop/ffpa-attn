@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <optional>
 #include "backend.h"
+#include "device_info.h"
 #include "layout.cuh"
 // Routing-only: the family entry definitions live in dispatch/*.cuh and are
 // explicitly instantiated by the generated per-family TUs (env.py); this TU
@@ -106,47 +107,25 @@ void launch_ffpa_attn_fwd_template(
        impl_hint == ffpa::CudaBackendImpl::CUTE_FP8_SM_89);
   const bool force_fp4 =
       (impl_hint == ffpa::CudaBackendImpl::CUTE_TMA_FP4_SM_120);
+  const auto& dev_info = ffpa::ffpa_get_device_info(Q.get_device());
 #ifdef ENABLE_FFPA_CUTE_EXT
 #ifdef ENABLE_FFPA_TMA_EXT
-  // NHD (diffusers BNHD) permute-view inputs are consumed natively by the
-  // fp8/fp4 cute paths (pre-kernels via Fp8InputLayout/strides + batched 4D
-  // TMA in the persist-D hybrid stage-1 fp16 kernel) and by the whole sm_120
-  // fp16/bf16 cute family (persist-D, split-D, M4N2). Every other fp16
-  // backend materializes packed copies here (same cost as a caller-side
-  // permute+contiguous) instead of silently corrupting.
-  bool nhd_in =
-      ffpa_is_nhd_view(Q) || ffpa_is_nhd_view(K) || ffpa_is_nhd_view(V);
-  // Strided-NHD inputs (fused-QKV interleaved chunk views): neither
-  // BHND-packed nor a packed-NHD permute view.
-  const bool strided_in = (!ffpa_is_bhnd_packed(Q) && !ffpa_is_nhd_view(Q)) ||
-                          (!ffpa_is_bhnd_packed(K) && !ffpa_is_nhd_view(K)) ||
-                          (!ffpa_is_bhnd_packed(V) && !ffpa_is_nhd_view(V));
-  auto prop_nhd = at::cuda::getCurrentDeviceProperties();
+  // NHD (diffusers BNHD) and strided-NHD (fused-QKV interleaved chunk) views
+  // are consumed natively by the fp8/fp4 cute paths (pre-kernels via
+  // Fp8InputLayout/strides + batched 4D TMA in persist-D hybrid stage-1 fp16)
+  // and by the whole sm_120 fp16/bf16 CUTE_TMA family (persist-D, split-D,
+  // M4N2). Every other fp16 backend indexes packed BHND storage and would
+  // silently corrupt non-BHND views; materialize packed copies here (same cost
+  // as a caller-side permute+contiguous).
   const bool fp16_nhd_ok = !force_tma && !force_native && !force_cute &&
-                           prop_nhd->major >= 12 && kHeadDim % 32 == 0 &&
-                           attn_bias.numel() == 0 && dropout_p == 0.0;
-  if (nhd_in && !force_fp8 && !force_fp4 && !fp16_nhd_ok) {
-    if (ffpa_is_nhd_view(Q))
+                           dev_info.major >= 12 && kHeadDim % 32 == 0 &&
+                           !has_attn_bias && !has_dropout;
+  if (!force_fp8 && !force_fp4 && !fp16_nhd_ok) {
+    if (!ffpa_is_bhnd_packed(Q))
       Q = Q.contiguous();
-    if (ffpa_is_nhd_view(K))
+    if (!ffpa_is_bhnd_packed(K))
       K = K.contiguous();
-    if (ffpa_is_nhd_view(V))
-      V = V.contiguous();
-    nhd_in = false;
-  }
-  // Strided-NHD inputs are consumed natively by the fp8/fp4 families
-  // (relaxed ffpa_layout_of gate across persist-D/split-D/M4N2) and the
-  // whole fp16/bf16 CUTE_TMA family (stride-parameterized TMA rows);
-  // every other backend indexes packed storage and would silently
-  // mis-index. Materialize them the same way unsupported NHD views are
-  // materialized above.
-  const bool fp16_strided_ok = fp16_nhd_ok;
-  if (strided_in && !force_fp8 && !force_fp4 && !fp16_strided_ok) {
-    if (!ffpa_is_bhnd_packed(Q) && !ffpa_is_nhd_view(Q))
-      Q = Q.contiguous();
-    if (!ffpa_is_bhnd_packed(K) && !ffpa_is_nhd_view(K))
-      K = K.contiguous();
-    if (!ffpa_is_bhnd_packed(V) && !ffpa_is_nhd_view(V))
+    if (!ffpa_is_bhnd_packed(V))
       V = V.contiguous();
   }
 #endif
@@ -158,9 +137,8 @@ void launch_ffpa_attn_fwd_template(
   // check covers the fp16/bf16 family, where every other path (TMA/NATIVE/
   // CUTE hints, sm80/sm90) stores through a BHND-packed descriptor and
   // would silently corrupt an NHD-packed O.
-  if (ffpa_is_nhd_view(O) && !force_fp8 && !force_fp4) {
-    auto prop_o = at::cuda::getCurrentDeviceProperties();
-    TORCH_CHECK(prop_o->major >= 12 && force_cute_tma && kHeadDim % 32 == 0,
+  if (!force_fp8 && !force_fp4 && ffpa_is_nhd_view(O)) {
+    TORCH_CHECK(dev_info.major >= 12 && force_cute_tma && kHeadDim % 32 == 0,
                 "ffpa_attn: NHD (BNHD) output requires the fp16 sm120 CUTE_TMA "
                 "path (%32 == 0)");
   }
@@ -182,8 +160,7 @@ void launch_ffpa_attn_fwd_template(
   const int D_og = Q.size(3);
   const bool d_padded = D_og != kHeadDim;
 #ifdef ENABLE_FFPA_TMA_EXT
-  auto prop_pad = at::cuda::getCurrentDeviceProperties();
-  const bool tma_kernel_active = force_tma && prop_pad->major >= 9;
+  const bool tma_kernel_active = force_tma && dev_info.major >= 9;
 #else
   const bool tma_kernel_active = false;
 #endif
@@ -250,15 +227,14 @@ void launch_ffpa_attn_fwd_template(
 #if defined(ENABLE_FFPA_TMA_EXT) || defined(ENABLE_FFPA_FP8_SM89_EXT)
   if ((force_tma || force_cute_tma || force_fp8 || force_fp4) &&
       !force_native && !force_cute) {
-    auto prop = at::cuda::getCurrentDeviceProperties();
     // fp8 additionally admits real Ada (sm_89, major==8 minor>=9): the
     // fp8 family has a TMA-free sm_89 persist-D kernel (dispatch picks
     // it via on_sm89 = major<12). Everything else below needs sm_90+.
-    if (prop->major >= 9 ||
-        (force_fp8 && !force_fp4 && prop->major == 8 && prop->minor >= 9)) {
+    if (dev_info.major >= 9 || (force_fp8 && !force_fp4 &&
+                                dev_info.major == 8 && dev_info.minor >= 9)) {
       if (force_fp4) {
 #ifdef ENABLE_FFPA_TMA_EXT
-        TORCH_CHECK(prop->major >= 12,
+        TORCH_CHECK(dev_info.major >= 12,
                     "ffpa_attn: the CUTE_TMA_FP4_SM_120 family requires an "
                     "sm_120 device");
 #if defined(ENABLE_FFPA_QUANT_SPLIT_D)
@@ -327,7 +303,7 @@ void launch_ffpa_attn_fwd_template(
         }
 #endif
 #endif
-      } else if (prop->major == 9 || prop->major == 10) {
+      } else if (dev_info.major == 9 || dev_info.major == 10) {
         // sm_90/100 (228 KB smem): WS path, setmaxnreg effective.
         ffpa::ffpa_fwd_native_tma<kDataType, kHeadDim, kMmaAccFloat32QK,
                                   kMmaAccFloat32PV, kStage>(p);
@@ -363,11 +339,10 @@ void launch_ffpa_attn_fwd_template(
   // have no kernel for this config: raise instead of silently degrading
   // to the fp16 family.
   if (force_fp8 || force_fp4) {
-    auto prop_ft = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(false,
                 "ffpa_attn: the requested quantized family cannot run on "
                 "sm_",
-                prop_ft->major * 10 + prop_ft->minor,
+                dev_info.major * 10 + dev_info.minor,
                 force_fp4 ? " (CUTE_TMA_FP4_SM_120 needs sm_120)"
                           : " (fp8 needs sm_89+ via CUTE_FP8_SM_89, or "
                             "sm_120 via CUTE_TMA_FP8_SM_120)");

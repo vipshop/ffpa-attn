@@ -3,20 +3,32 @@
 // launch.cuh::launch_ffpa_attn_fwd_template; the routing layer fills
 // FfpaFwdParams once and the generated per-family TUs instantiate these.
 #pragma once
-#include <ATen/cuda/CUDAContext.h>
+#include "device_info.h"
 #include "dispatch.cuh"
 #include "launch/native_fp16.cuh"
 
 namespace ffpa {
+
+// NOTES: Native cp.async/TMA kernels write LSE unconditionally; materialize a
+// scratch buffer on demand when the caller passed an empty tensor (inference).
+inline torch::Tensor ensure_native_lse(const FfpaFwdParams& p) {
+  if (p.softmax_lse.numel() != 0) {
+    return p.softmax_lse;
+  }
+  return torch::empty(
+      {p.Nb, p.Nh, p.Nq},
+      torch::TensorOptions().dtype(torch::kFloat32).device(p.Q.device()));
+}
 
 // Native general cp.async path + Nq==1 split-KV decode fast-path (fallback
 // when no TMA/CuTe backend is selected). Config + decode live in native/.
 template <typename kDataType, const int kHeadDim, const int kMmaAccFloat32QK,
           const int kMmaAccFloat32PV, const int kStage>
 void ffpa_fwd_native_sm80(const FfpaFwdParams& p) {
+  const auto lse = ensure_native_lse(p);
   launch_native_fwd_split_d_sm80<kDataType, kHeadDim, kMmaAccFloat32QK,
                                  kMmaAccFloat32PV, kStage>(
-      p.Q, p.K, p.V, p.O, p.attn_bias, p.softmax_lse, p.causal, p.softmax_scale,
+      p.Q, p.K, p.V, p.O, p.attn_bias, lse, p.causal, p.softmax_scale,
       p.dropout_p, p.philox_seed, p.philox_offset);
 }
 
@@ -29,8 +41,9 @@ template <typename kDataType, const int kHeadDim, const int kMmaAccFloat32QK,
           const int kMmaAccFloat32PV, const int kStage>
 void ffpa_fwd_native_tma(const FfpaFwdParams& p) {
 #ifdef ENABLE_FFPA_TMA_EXT
-  auto prop = at::cuda::getCurrentDeviceProperties();
-  if (prop->major == 9 || prop->major == 10) {
+  const auto lse = ensure_native_lse(p);
+  const auto& dev_info = ffpa::ffpa_get_device_info(p.Q.get_device());
+  if (dev_info.major == 9 || dev_info.major == 10) {
     // sm_90/100 (228 KB smem): WS path, setmaxnreg effective.
     if (!p.has_attn_bias && !(p.dropout_p > 0.0) && kHeadDim <= 512) {
       // w/ kPersistQg2s = 1
@@ -39,8 +52,8 @@ void ffpa_fwd_native_tma(const FfpaFwdParams& p) {
           64 /*kQKDChunk*/, 64 /*kVDChunk*/, 0 /*kShareSmemQKV*/,
           1 /*kPersistQg2s*/, 8 /*kMmaTileSeqLenQ*/, 16 /*kValTileSeqLenK*/,
           128 /*kProducerThreads*/, 0 /*kNonWS*/>(
-          p.Q, p.K, p.V, p.O, p.attn_bias, p.softmax_lse, p.causal,
-          p.softmax_scale, p.dropout_p, p.philox_seed, p.philox_offset);
+          p.Q, p.K, p.V, p.O, p.attn_bias, lse, p.causal, p.softmax_scale,
+          p.dropout_p, p.philox_seed, p.philox_offset);
     } else {
       // w/ kPersistQg2s = 0
       launch_native_fwd_split_d_sm120<
@@ -48,8 +61,8 @@ void ffpa_fwd_native_tma(const FfpaFwdParams& p) {
           64 /*kQKDChunk*/, 64 /*kVDChunk*/, 0 /*kShareSmemQKV*/,
           0 /*kPersistQg2s*/, 8 /*kMmaTileSeqLenQ*/, 16 /*kValTileSeqLenK*/,
           128 /*kProducerThreads*/, 0 /*kNonWS*/>(
-          p.Q, p.K, p.V, p.O, p.attn_bias, p.softmax_lse, p.causal,
-          p.softmax_scale, p.dropout_p, p.philox_seed, p.philox_offset);
+          p.Q, p.K, p.V, p.O, p.attn_bias, lse, p.causal, p.softmax_scale,
+          p.dropout_p, p.philox_seed, p.philox_offset);
     }
   } else {
     // sm_120a (99 KB smem): non-WS path.
@@ -61,8 +74,8 @@ void ffpa_fwd_native_tma(const FfpaFwdParams& p) {
         (kStage > 3 ? 3 : kStage), 32 /*kQKDChunk*/, 64 /*kVDChunk*/,
         0 /*kShareSmemQKV*/, 0 /*kPersistQg2s*/, 8 /*kMmaTileSeqLenQ*/,
         16 /*kValTileSeqLenK*/, 128 /*kProducerThreads*/, 1 /*kNonWS*/>(
-        p.Q, p.K, p.V, p.O, p.attn_bias, p.softmax_lse, p.causal,
-        p.softmax_scale, p.dropout_p, p.philox_seed, p.philox_offset);
+        p.Q, p.K, p.V, p.O, p.attn_bias, lse, p.causal, p.softmax_scale,
+        p.dropout_p, p.philox_seed, p.philox_offset);
   }
 #else
   TORCH_CHECK(false, "ffpa_attn: native TMA path not compiled");
