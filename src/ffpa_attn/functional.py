@@ -41,12 +41,14 @@ except Exception:
 try:
   from .cuda import (  # D > 256
     _ffpa_attn_forward_cuda,
+    CUDA_FWD_V2_AVAILABLE,
     F16_ACC_AVAILABLE,
     CUDA_INPUT_FP16_AVAILABLE,
     CUDA_MASK_FP32_AVAILABLE,
   )
 except Exception:
   _ffpa_attn_forward_cuda = None
+  CUDA_FWD_V2_AVAILABLE = False
   F16_ACC_AVAILABLE = False
   CUDA_INPUT_FP16_AVAILABLE = True
   CUDA_MASK_FP32_AVAILABLE = True
@@ -188,6 +190,33 @@ def _is_sm120_or_later() -> bool:
   return (major, minor) >= (12, 0)
 
 
+_ORIG_FFPA_ATTN_FORWARD_CUDA = _ffpa_attn_forward_cuda
+_ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_FWD_CUDA_V2_OP = (
+  torch.ops.ffpa_attn._fwd_cuda_v2.default if CUDA_FWD_V2_AVAILABLE else None
+)
+_DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
+
+
+@torch._dynamo.assume_constant_result
+def _device_capability_cached(device_index: int) -> tuple[int, int]:
+  cap = _DEVICE_CAP_CACHE.get(device_index)
+  if cap is None:
+    cap = _ORIG_GET_DEVICE_CAPABILITY(device_index)
+    _DEVICE_CAP_CACHE[device_index] = cap
+  return cap
+
+
+def _device_capability(device: torch.device) -> tuple[int, int]:
+  """Process-cached ``(major, minor)`` capability for a CUDA device."""
+  if torch.cuda.get_device_capability is not _ORIG_GET_DEVICE_CAPABILITY:
+    return torch.cuda.get_device_capability(device)
+  idx = (
+    device.index if device.index is not None else torch.cuda.current_device()
+  )
+  return _device_capability_cached(idx)
+
+
 @lru_cache(maxsize=16)
 def _device_arch_and_sm(device: torch.device) -> tuple[int, int]:
   """Return cached architecture and SM count for low-wave routing.
@@ -229,7 +258,71 @@ def _fp8_sm89_active(backend: CUDABackend, device: torch.device) -> bool:
     return True
   if device.type != "cuda":
     return False
-  return torch.cuda.get_device_capability(device)[0] < 12
+  return _device_capability(device)[0] < 12
+
+
+def _resolve_cuda_impl_hint(backend: CUDABackend, device: torch.device) -> int:
+  """Pure stateless resolution of the C++ ``CudaBackendImpl`` integer code."""
+  if backend.enable_fp4:
+    return int(CudaBackendImpl.CUTE_TMA_FP4_SM_120)
+  if backend.enable_fp8:
+    if _fp8_sm89_active(backend, device):
+      return int(CudaBackendImpl.CUTE_FP8_SM_89)
+    return int(CudaBackendImpl.CUTE_TMA_FP8_SM_120)
+  if backend.enable_tma and backend.enable_cute:
+    return int(CudaBackendImpl.CUTE_TMA)
+  if backend.enable_tma:
+    return int(CudaBackendImpl.TMA)
+  if backend.enable_cute:
+    return int(CudaBackendImpl.CUTE)
+  return int(CudaBackendImpl.NATIVE)
+
+
+def _resolve_cuda_dispatch_spec(
+  backend: CUDABackend, device: torch.device, is_causal: bool
+) -> tuple:
+  """Resolve all scalar dispatch arguments without mutating ``backend``.
+
+  Under ``torch.compile``, Dynamo traces straight through this pure helper and
+  constant-folds all 19 scalar arguments into the single C++
+  ``torch.ops.ffpa_attn._fwd_cuda_v2`` FX node. In eager mode, ``CUDABackend``
+  caches this tuple per ``(device.index, is_causal, sm89_env)`` and invalidates
+  on any attribute mutation.
+  """
+  impl_hint = _resolve_cuda_impl_hint(backend, device)
+  is_sm89 = impl_hint == int(CudaBackendImpl.CUTE_FP8_SM_89)
+  pv_acc_code = (
+    _PV_ACC_F16 if is_sm89 else _PV_ACC_CODE[backend.fp8_pv_acc_type]
+  )
+  fp8_hybrid = (
+    bool(backend.enable_fp8 and is_causal)
+    if backend.fp8_hybrid is None else bool(backend.fp8_hybrid)
+  )
+  fp4_hybrid = (
+    bool(backend.enable_fp4 and is_causal)
+    if backend.fp4_hybrid is None else bool(backend.fp4_hybrid)
+  )
+  return (
+    impl_hint,
+    int(backend.stages),
+    _ACC_F32 if backend.acc == "f32" else _ACC_F16,
+    bool(backend.fp8_smooth_k),
+    bool(backend.fp8_smooth_v),
+    _QUANT_METHOD_CODE[backend.fp8_q_quant_method],
+    _QUANT_METHOD_CODE[backend.fp8_k_quant_method],
+    _QUANT_METHOD_CODE[backend.fp8_v_quant_method],
+    pv_acc_code,
+    _QK_MM_TYPE_CODE[backend.fp8_qk_mm_type],
+    fp8_hybrid,
+    int(backend.fp8_hybrid_n_early),
+    fp4_hybrid,
+    int(backend.fp4_hybrid_n_early),
+    bool(backend.fp8_hadamard),
+    bool(backend.fp4_hadamard),
+    _FP4_PV_MM_CODE[backend.fp4_pv_mm_type],
+    bool(backend.fp4_smooth_v),
+    _TENSOR_LAYOUT_CODE[backend.tensor_layout],
+  )
 
 
 def _adapt_backend_for_fp8_sm89(backend: CUDABackend) -> None:
@@ -248,28 +341,10 @@ def _adapt_backend_for_fp8_sm89(backend: CUDABackend) -> None:
 def _apply_cuda_backend_hint(
   backend: CUDABackend, device: torch.device
 ) -> None:
-  """Set C++ backend impl hint from CUDABackend flags before kernel launch.
-
-  Mapping: (enable_tma, enable_cute) → hint. No flag set → NATIVE (Legacy).
-  The fp8 family is arch-resolved here: pre-sm120 devices (or an explicit
-  force) resolve to the TMA-free CUTE_FP8_SM_89 kernel, sm120+ to the
-  CUTE_TMA_FP8_SM_120 TMA family.
-  """
-  if getattr(backend, "enable_fp4", False):
-    set_cuda_backend_impl(CudaBackendImpl.CUTE_TMA_FP4_SM_120)
-  elif getattr(backend, "enable_fp8", False):
-    if _fp8_sm89_active(backend, device):
-      set_cuda_backend_impl(CudaBackendImpl.CUTE_FP8_SM_89)
-    else:
-      set_cuda_backend_impl(CudaBackendImpl.CUTE_TMA_FP8_SM_120)
-  elif backend.enable_tma and backend.enable_cute:
-    set_cuda_backend_impl(CudaBackendImpl.CUTE_TMA)
-  elif backend.enable_tma:
-    set_cuda_backend_impl(CudaBackendImpl.TMA)
-  elif backend.enable_cute:
-    set_cuda_backend_impl(CudaBackendImpl.CUTE)
-  else:
-    set_cuda_backend_impl(CudaBackendImpl.NATIVE)
+  """Set C++ backend impl hint from CUDABackend flags before kernel launch."""
+  set_cuda_backend_impl(
+    CudaBackendImpl(_resolve_cuda_impl_hint(backend, device))
+  )
 
 
 def _cuda_input_guard_and_mask_downcast(
@@ -417,6 +492,195 @@ def _should_route_low_wave_sdpa(
   ) == SDPBackend.FLASH_ATTENTION.value
 
 
+def _ffpa_attn_forward_with_spec(
+  query: torch.Tensor,
+  key: torch.Tensor,
+  value: torch.Tensor,
+  is_causal: bool,
+  scale: float | None,
+  enable_gqa: bool,
+  spec: tuple,
+  *,
+  enable_fp4: bool = False,
+  fp4_delta_s_chunk: bool = False,
+  fp4_delta_s_budget_mb: int = 0,
+) -> torch.Tensor:
+  """Pure-primitive CUDA fast path backed by C++ ``ffpa_attn::_fwd_cuda_v2``.
+
+  Accepts only tensors and an immutable scalar ``spec`` tuple (from
+  :func:`_resolve_cuda_dispatch_spec`) so callers such as ``cache-dit`` can
+  cache the spec under ``@torch._dynamo.assume_constant_result`` and compile
+  with 0 graph breaks and 1 single ``ffpa_attn::_fwd_cuda_v2`` FX node.
+  """
+  (
+    impl_hint,
+    stages,
+    acc_code,
+    fp8_smooth_k,
+    fp8_smooth_v,
+    fp8_q_qm,
+    fp8_k_qm,
+    fp8_v_qm,
+    fp8_pv_acc,
+    fp8_qk_mm,
+    fp8_hybrid,
+    fp8_hybrid_n_early,
+    fp4_hybrid,
+    fp4_hybrid_n_early,
+    fp8_hadamard,
+    fp4_hadamard,
+    fp4_pv_mm,
+    fp4_smooth_v,
+    tensor_layout_code,
+  ) = spec
+  nhd = tensor_layout_code == 0
+  nq = query.size(1) if nhd else query.size(2)
+  nkv = key.size(1) if nhd else key.size(2)
+  head_dim = query.size(-1)
+  short_seq = 8 <= nq < 512 or nkv < 512
+  if short_seq and os.environ.get("FFPA_FORCE_NO_SDPA_FALLBACK", "0") in (
+    "",
+    "0",
+  ):
+    if nhd:
+      out = torch._C._nn.scaled_dot_product_attention(
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=is_causal,
+        scale=scale,
+        enable_gqa=enable_gqa,
+      )
+      return out.transpose(1, 2).contiguous()
+    return torch._C._nn.scaled_dot_product_attention(
+      query,
+      key,
+      value,
+      attn_mask=None,
+      dropout_p=0.0,
+      is_causal=is_causal,
+      scale=scale,
+      enable_gqa=enable_gqa,
+    )
+  if not CUDA_INPUT_FP16_AVAILABLE and query.dtype is torch.float16:
+    raise RuntimeError(
+      "ffpa_attn: fp16 inputs are disabled in this build; rebuild with "
+      "ENABLE_FFPA_CUDA_INPUT_FP16=1 to enable them."
+    )
+  scale_v = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
+
+  # NVFP4: split the query sequence so the quadratic fp32 delta_s workspace
+  # stays within CUDABackend.fp4_delta_s_budget_mb when
+  # CUDABackend.fp4_delta_s_chunk is on (bit-exact for dense attention; see
+  # _fp4_delta_s_query_chunk_rows). Causal is excluded because the fp4
+  # hybrid stage-2 row-offset math assumes one launch over
+  # [q_start_row, Nq).
+  if enable_fp4 and not is_causal and fp4_delta_s_chunk:
+    chunk_rows = _fp4_delta_s_query_chunk_rows(
+      query, key, nhd, fp4_delta_s_budget_mb
+    )
+    if chunk_rows is not None and chunk_rows < nq:
+      global _FP4_CHUNK_LOGGED
+      if not _FP4_CHUNK_LOGGED:
+        _FP4_CHUNK_LOGGED = True
+        logger.info(
+          "ffpa_attn: fp4 delta_s workspace split: Nq=%d Nkv=%d -> %d-row "
+          "query chunks (fp4_delta_s_budget_mb=%d)",
+          nq,
+          nkv,
+          chunk_rows,
+          fp4_delta_s_budget_mb,
+        )
+      seq_dim = 1 if nhd else 2
+      starts = list(range(0, nq, chunk_rows))
+      if len(starts) > 1 and nq - starts[-1] < _FP4_MIN_CHUNK_ROWS:
+        starts.pop()  # fold a short tail into the previous chunk
+      out = torch.empty_like(query)
+      for i, r0 in enumerate(starts):
+        r1 = starts[i + 1] if i + 1 < len(starts) else nq
+        out.narrow(seq_dim, r0, r1 - r0).copy_(
+          _ffpa_attn_forward_with_spec(
+            query.narrow(seq_dim, r0, r1 - r0),
+            key,
+            value,
+            False,
+            scale_v,
+            enable_gqa,
+            spec,
+            enable_fp4=False,
+          )
+        )
+      return out
+
+  causal_i = int(is_causal)
+  if _ffpa_attn_forward_cuda is not _ORIG_FFPA_ATTN_FORWARD_CUDA:
+    return _ffpa_attn_forward_cuda(
+      query,
+      key,
+      value,
+      None,
+      None,
+      stages,
+      acc_code,
+      causal_i,
+      scale_v,
+      0.0,
+      0,
+      0,
+      fp8_smooth_k,
+      fp8_smooth_v,
+      fp8_q_qm,
+      fp8_k_qm,
+      fp8_v_qm,
+      fp8_pv_acc,
+      fp8_qk_mm,
+      fp8_hybrid,
+      fp8_hybrid_n_early,
+      fp4_hybrid,
+      fp4_hybrid_n_early,
+      fp8_hadamard,
+      fp4_hadamard,
+      fp4_pv_mm,
+      fp4_smooth_v,
+      tensor_layout_code,
+      impl_hint=impl_hint,
+      return_lse=False,
+    )[0]
+  return _FWD_CUDA_V2_OP(
+    query,
+    key,
+    value,
+    None,
+    impl_hint,
+    stages,
+    acc_code,
+    causal_i,
+    scale_v,
+    0.0,
+    0,
+    0,
+    fp8_smooth_k,
+    fp8_smooth_v,
+    fp8_q_qm,
+    fp8_k_qm,
+    fp8_v_qm,
+    fp8_pv_acc,
+    fp8_qk_mm,
+    fp8_hybrid,
+    fp8_hybrid_n_early,
+    fp4_hybrid,
+    fp4_hybrid_n_early,
+    fp8_hadamard,
+    fp4_hadamard,
+    fp4_pv_mm,
+    fp4_smooth_v,
+    tensor_layout_code,
+    False,
+  )[0]
+
+
 def _ffpa_attn_forward(
   query: torch.Tensor,
   key: torch.Tensor,
@@ -436,132 +700,106 @@ def _ffpa_attn_forward(
 
   Returns ``None`` when the config needs the full :func:`ffpa_attn_func`
   chain (grad mode on, small-D with the backend gate disabled, ``D > 1024``,
-  ``Nq < 512``, ``Nkv < 512``, bf16 with ``acc='f16'``, or
-  ``forward_backend.tensor_layout='NHD'`` on a non-persist-D path). The
-  caller is responsible for pre-validated packed inputs (BHND fp16/bf16,
-  or NHD when ``forward_backend.tensor_layout='NHD'``).
+  bf16 with ``acc='f16'``, or ``forward_backend.tensor_layout='NHD'`` on an
+  unsupported headdim/backend). The caller is responsible for pre-validated
+  packed inputs (BHND fp16/bf16, or NHD when
+  ``forward_backend.tensor_layout='NHD'``).
 
   :param enable_gqa: Unused by the CUDA kernel (GQA head grouping is
       native); accepted for signature compatibility with future
       Triton / CuTeDSL fast paths.
   """
   nhd = forward_backend.tensor_layout == "NHD"
+  head_dim = query.size(-1)
   if nhd:
-    if not forward_backend.is_nhd_supported(query.size(-1)):
+    if not forward_backend.is_nhd_supported(head_dim):
       return None
     nq, nkv = query.size(1), key.size(1)
   else:
     nq, nkv = query.size(2), key.size(2)
   if (
     _ffpa_attn_forward_cuda is None or torch.is_grad_enabled()
-    or query.dtype is torch.bfloat16 and forward_backend.acc == "f16"
-    or _should_use_aten_small_d_forward(forward_backend, query.size(-1))
-    or query.size(-1) > 1024 or 8 <= nq < 512 or nkv < 512
+    or (query.dtype is torch.bfloat16 and forward_backend.acc == "f16")
+    or head_dim > 1024
   ):
     return None
-  # Same in-place resolution normalize_inputs would perform (idempotent).
-  forward_backend.is_causal = is_causal
-  if forward_backend.enable_fp8 and _fp8_sm89_active(
-    forward_backend, query.device
-  ):
-    _adapt_backend_for_fp8_sm89(forward_backend)
-  if forward_backend.fp8_hybrid is None:
-    forward_backend.fp8_hybrid = bool(forward_backend.enable_fp8 and is_causal)
-  if forward_backend.fp4_hybrid is None:
-    forward_backend.fp4_hybrid = bool(forward_backend.enable_fp4 and is_causal)
-  _apply_cuda_backend_hint(forward_backend, query.device)
-  _cuda_input_guard_and_mask_downcast(query, None)  # fp16 guard only here
+  if head_dim <= _ATEN_SMALL_HEAD_DIM_MAX:
+    if head_dim < _FFPA_SMALL_HEAD_DIM_MIN:
+      return None
+    small_d_env = os.environ.get("FFPA_CUDA_ALLOW_SMALL_D")
+    if small_d_env is not None and not int(small_d_env):
+      return None
+  compiling = torch.compiler.is_compiling()
   # Keep this cheap prefilter a strict subset of the helper's full conditions.
   if (
-    not is_causal and not forward_backend.enable_fp8
-    and not forward_backend.enable_fp4 and query.size(-1) == 128 and nq == nkv
-    and nq >= 2048 and nq % 128 == 0 and _should_route_low_wave_sdpa(
-      query, key, value, is_causal, scale, enable_gqa, forward_backend, nhd
-    )
+    not compiling and not is_causal and not forward_backend.enable_fp8
+    and not forward_backend.enable_fp4 and head_dim == 128 and nq == nkv
+    and nq >= 2048 and nq % 128 == 0
   ):
-    q, k, v = query, key, value
-    if nhd:
-      q, k, v = (t.permute(0, 2, 1, 3) for t in (q, k, v))
-    out = torch._C._nn.scaled_dot_product_attention(
-      q,
-      k,
-      v,
-      attn_mask=None,
-      dropout_p=0.0,
-      is_causal=False,
-      scale=scale,
-      enable_gqa=enable_gqa,
-    )
-    return out.permute(0, 2, 1, 3) if nhd else out
-  scale_v = 1.0 / math.sqrt(query.size(-1)) if scale is None else float(scale)
+    _cuda_input_guard_and_mask_downcast(query, None)
+    if _should_route_low_wave_sdpa(
+      query, key, value, is_causal, scale, enable_gqa, forward_backend, nhd
+    ):
+      q, k, v = query, key, value
+      if nhd:
+        q, k, v = (t.permute(0, 2, 1, 3) for t in (q, k, v))
+      out = torch._C._nn.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=scale,
+        enable_gqa=enable_gqa,
+      )
+      return out.permute(0, 2, 1, 3) if nhd else out
 
-  def _run(q: torch.Tensor) -> torch.Tensor:
-    O, _ = _ffpa_attn_forward_cuda(
-      q,
+  if compiling:
+    spec = _resolve_cuda_dispatch_spec(forward_backend, query.device, is_causal)
+  else:
+    spec = forward_backend._get_eager_dispatch_spec(query.device, is_causal)
+
+  if CUDA_FWD_V2_AVAILABLE:
+    return _ffpa_attn_forward_with_spec(
+      query,
       key,
       value,
-      None,
-      None,
-      forward_backend.stages,
-      forward_backend.acc_code,
-      int(is_causal),
-      scale_v,
-      0.0,
-      0,
-      0,
-      forward_backend.fp8_smooth_k,
-      forward_backend.fp8_smooth_v,
-      forward_backend.fp8_q_quant_method_code,
-      forward_backend.fp8_k_quant_method_code,
-      forward_backend.fp8_v_quant_method_code,
-      forward_backend.fp8_pv_acc_code,
-      forward_backend.fp8_qk_mm_type_code,
-      forward_backend.fp8_hybrid,
-      forward_backend.fp8_hybrid_n_early,
-      forward_backend.fp4_hybrid,
-      forward_backend.fp4_hybrid_n_early,
-      forward_backend.fp8_hadamard,
-      forward_backend.fp4_hadamard,
-      forward_backend.fp4_pv_mm_type_code,
-      forward_backend.fp4_smooth_v,
-      forward_backend.tensor_layout_code,
+      is_causal,
+      scale,
+      enable_gqa,
+      spec,
+      enable_fp4=forward_backend.enable_fp4,
+      fp4_delta_s_chunk=forward_backend.fp4_delta_s_chunk,
+      fp4_delta_s_budget_mb=forward_backend.fp4_delta_s_budget_mb,
     )
-    return O
 
-  # NVFP4: split the query sequence so the quadratic fp32 delta_s workspace
-  # stays within CUDABackend.fp4_delta_s_budget_mb when
-  # CUDABackend.fp4_delta_s_chunk is on (bit-exact for dense attention; see
-  # _fp4_delta_s_query_chunk_rows). Causal is excluded because the fp4
-  # hybrid stage-2 row-offset math assumes one launch over
-  # [q_start_row, Nq).
-  if forward_backend.enable_fp4 and not is_causal and forward_backend.fp4_delta_s_chunk:
-    chunk_rows = _fp4_delta_s_query_chunk_rows(
-      query, key, nhd, forward_backend.fp4_delta_s_budget_mb
-    )
-    if chunk_rows is not None and chunk_rows < nq:
-      global _FP4_CHUNK_LOGGED
-      if not _FP4_CHUNK_LOGGED:
-        _FP4_CHUNK_LOGGED = True
-        logger.info(
-          "ffpa_attn: fp4 delta_s workspace split: Nq=%d Nkv=%d -> %d-row "
-          "query chunks (fp4_delta_s_budget_mb=%d)",
-          nq,
-          nkv,
-          chunk_rows,
-          forward_backend.fp4_delta_s_budget_mb,
-        )
-      seq_dim = 1 if nhd else 2
-      starts = list(range(0, nq, chunk_rows))
-      if len(starts) > 1 and nq - starts[-1] < _FP4_MIN_CHUNK_ROWS:
-        starts.pop()  # fold a short tail into the previous chunk
-      out = torch.empty_like(query)
-      for i, r0 in enumerate(starts):
-        r1 = starts[i + 1] if i + 1 < len(starts) else nq
-        out.narrow(seq_dim, r0,
-                   r1 - r0).copy_(_run(query.narrow(seq_dim, r0, r1 - r0)))
-      return out
-
-  return _run(query)
+  # Legacy fallback when C++ _fwd_cuda_v2 is unavailable.
+  short_seq = 8 <= nq < 512 or nkv < 512
+  if short_seq and os.environ.get("FFPA_FORCE_NO_SDPA_FALLBACK", "0") in (
+    "",
+    "0",
+  ):
+    return None
+  _cuda_input_guard_and_mask_downcast(query, None)
+  scale_v = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
+  _apply_cuda_backend_hint(forward_backend, query.device)
+  O, _ = _ffpa_attn_forward_cuda(
+    query,
+    key,
+    value,
+    None,
+    None,
+    spec[1],
+    spec[2],
+    int(is_causal),
+    scale_v,
+    0.0,
+    0,
+    0,
+    *spec[3:],
+  )
+  return O
 
 
 def _normalize_grad_kv_storage_dtype(
@@ -832,6 +1070,7 @@ class CUDABackend(Backend):
     self._resolve_impl_defaults()
     self.stages = self._default_cuda_stages(
     ) if self.stages is None else self.stages
+    object.__setattr__(self, "_eager_dispatch_cache", {})
 
   def _resolve_impl_defaults(self) -> None:
     """Fill ``enable_tma``/``enable_cute`` defaults before kernel launch.
@@ -856,6 +1095,35 @@ class CUDABackend(Backend):
         self.enable_tma = False
       if self.enable_cute is None:
         self.enable_cute = False
+
+  def __setattr__(self, name: str, value) -> None:
+    object.__setattr__(self, name, value)
+    if name != "_eager_dispatch_cache":
+      cache = self.__dict__.get("_eager_dispatch_cache")
+      if cache is not None:
+        cache.clear()
+
+  def _get_eager_dispatch_spec(
+    self, device: torch.device, is_causal: bool
+  ) -> tuple:
+    if torch.cuda.get_device_capability is not _ORIG_GET_DEVICE_CAPABILITY:
+      return _resolve_cuda_dispatch_spec(self, device, is_causal)
+    cache = self.__dict__.get("_eager_dispatch_cache")
+    if cache is None:
+      cache = {}
+      object.__setattr__(self, "_eager_dispatch_cache", cache)
+    idx = (
+      device.index if device.index is not None else torch.cuda.current_device()
+    )
+    sm89_env = (
+      os.environ.get("FFPA_FP8_SM89_FORCE") if self.enable_fp8 else None
+    )
+    key = (idx, is_causal, sm89_env)
+    spec = cache.get(key)
+    if spec is None:
+      spec = _resolve_cuda_dispatch_spec(self, device, is_causal)
+      cache[key] = spec
+    return spec
 
   @property
   def acc_code(self) -> int:
@@ -1600,7 +1868,9 @@ class _FFPAAttnFunc(torch.autograd.Function):
     elif isinstance(meta.forward_meta, CUDABackend):
       forward_meta = meta.forward_meta
       assert _ffpa_attn_forward_cuda is not None, "CUDA backend is not available."
-      _apply_cuda_backend_hint(forward_meta, q.device)
+      impl_hint = _resolve_cuda_impl_hint(forward_meta, q.device)
+      if not CUDA_FWD_V2_AVAILABLE:
+        _apply_cuda_backend_hint(forward_meta, q.device)
       attn_bias = _cuda_input_guard_and_mask_downcast(q, attn_bias)
       rng_state = _reserve_large_d_dropout_rng(q, k, meta.attn_meta.dropout_p)
       O, lse = _ffpa_attn_forward_cuda(
@@ -1631,6 +1901,8 @@ class _FFPAAttnFunc(torch.autograd.Function):
         forward_meta.fp4_hadamard,
         forward_meta.fp4_pv_mm_type_code,
         forward_meta.fp4_smooth_v,
+        impl_hint=impl_hint,
+        return_lse=is_grad,
       )
     elif isinstance(meta.forward_meta, TritonBackend):
       forward_meta = meta.forward_meta
