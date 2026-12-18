@@ -67,12 +67,12 @@ def _is_sm100a() -> bool:
     return False
   if hasattr(torch.version, "hip") and torch.version.hip is not None:
     return False
-  return torch.cuda.get_device_capability() == (10, 0)
+  return torch.cuda.get_device_capability() in ((10, 0), (10, 3))
 
 
 requires_sm100a = pytest.mark.skipif(
   not _is_sm100a(),
-  reason="SM100 D512 device tests require a compute capability 10.0 device",
+  reason="SM100 D512 device tests require a compute capability 10.0 or 10.3 device",
 )
 
 
@@ -329,9 +329,9 @@ def test_both_kernels_are_live():
   "major,minor,head_dim,head_dim_v,expected",
   [
     (10, 0, 512, 512, True),
-    # Exact specialisation, not a range: other Blackwell minors fall back
+    (10, 3, 512, 512, True),
+    # Explicit allowlist, not a range: unverified Blackwell minors fall back
     # until they have their own device evidence.
-    (10, 3, 512, 512, False),
     (11, 0, 512, 512, False),
     (12, 0, 512, 512, False),
     # Other head dims stay on the SM80 Split-D fallback.
@@ -339,6 +339,8 @@ def test_both_kernels_are_live():
     (10, 0, 576, 576, False),
     (10, 0, 512, 256, False),
     (10, 0, 256, 512, False),
+    (10, 3, 256, 256, False),
+    (10, 3, 576, 576, False),
     # Hopper keeps its own specialisation.
     (9, 0, 512, 512, False),
     (8, 0, 512, 512, False),
@@ -433,7 +435,7 @@ _DISPATCH_DOMAIN = [
 def test_device_capability_reports_sm100a():
   """The dispatch helper must read the minor, not just the major."""
   dev = torch.device("cuda", torch.cuda.current_device())
-  assert _cute_device_capability(dev) == (10, 0)
+  assert _cute_device_capability(dev) in ((10, 0), (10, 3))
 
 
 @requires_sm100a

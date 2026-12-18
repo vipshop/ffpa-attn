@@ -26,7 +26,7 @@ public config class; `ffpa_attn.cute` is the internal package name.
 
 | Device | Path | Applicable shapes |
 |---|---|---|
-| sm_100a (`CC == 10.0`) | `tcgen05` 2-CTA D=512 forward + backward (TMEM accumulators) | `head_dim == head_dim_v == 512` exactly |
+| sm_100a / sm_103a (`CC == 10.0` or `10.3`) | `tcgen05` 2-CTA D=512 forward + backward (TMEM accumulators) | `head_dim == head_dim_v == 512` exactly |
 | sm_90a (Hopper) | SM90 specialized kernels | `320 <= D <= 512` (symmetric q/k/v head dim) |
 | every other supported arch (sm_80+) | generic SM80 Split-D kernel | `64 <= D <= 1024` (`D % 32 == 0`; with `FFPA_CUTE_ALLOW_SMALL_D=0` the lower bound returns to 320) |
 
@@ -57,7 +57,7 @@ generic backward.
 
 | Constraint | Detail |
 |---|---|
-| GPU | `sm >= 80`. CC 10.0 gets the dedicated D=512 path, SM90 the specialized kernels, other supported archs use the SM80 fallback. SM120 and other Blackwell minors have no dedicated path yet. |
+| GPU | `sm >= 80`. CC 10.0 and 10.3 get the dedicated D=512 path, SM90 the specialized kernels, other supported archs use the SM80 fallback. SM120 and other Blackwell minors have no dedicated path yet. |
 | Dense head dim | `64 <= D <= 1024` (`D % 32 == 0` in the SM80 fallback). Small-D (`D <= 256`) runs the SM80 Split-D kernels by default; set `FFPA_CUTE_ALLOW_SMALL_D=0` to restore the SDPA fallback. |
 | SM90 specialized range | `320 <= D <= 512`, symmetric q/k/v head dim. |
 | SM100 dedicated range | `head_dim == head_dim_v == 512`, dense or packed varlen with **both** `cu_seqlens`, fp16/bf16, causal (bottom-right aligned) or non-causal, MHA/GQA/MQA via zero-stride broadcast. Rows with no legal key produce `O = 0` / `LSE = -inf`, and exactly zero gradient backward. |
@@ -105,7 +105,7 @@ supported set raises an actionable error instead of silently unpacking.
 
 ## Blackwell status
 
-**CC 10.0 (`sm100a`, B200) has a dedicated D=512 forward *and* backward** —
+**CC 10.0 / 10.3 (`sm100a` / `sm103a`, B200 / B300 / GB300) have a dedicated D=512 forward *and* backward** —
 a `tcgen05` 2-CTA kernel with TMEM accumulators and cluster-native
 barriers. The backward is four launches (preprocess, dV, dK, dQ): at D512 a
 single unsplit dK/dV tile would need 246272 bytes of SMEM, more than the
