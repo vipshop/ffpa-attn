@@ -72,7 +72,7 @@ def _is_sm100a() -> bool:
 
 requires_sm100a = pytest.mark.skipif(
   not _is_sm100a(),
-  reason="SM100 D512 device tests require a compute capability 10.0 or 10.3 device",
+  reason="SM100 D512 device tests require compute capability 10.0 or 10.3",
 )
 
 
