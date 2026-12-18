@@ -7,7 +7,8 @@ Two kinds of test live here and they are gated differently on purpose.
   and they run on any machine, so a laptop CI still catches a constant that
   drifts out of budget.
 * The **device tests** carry ``@requires_sm100a``. A skipped run is *not*
-  device evidence, so nothing here substitutes for running it on sm100a.
+  device evidence, so nothing here substitutes for running it on
+  sm100a/sm103a.
 
 The routing tests assert on the *dispatch decision* rather than on a kernel
 class name, so they keep proving the seam across refactors.
@@ -19,6 +20,7 @@ from typing import get_args
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.base_dsl.enums import Arch
 import pytest
 import torch
 import torch.nn.functional as F
@@ -32,6 +34,7 @@ from ffpa_attn.cute import (
   _use_sm100_d512_specialized,
 )
 from ffpa_attn.cute import _ffpa_fwd_sm100
+from ffpa_attn.cute import _utils as _cute_utils
 from ffpa_attn.cute._ffpa_fwd_sm100 import (
   SM100_D512_KERNEL_LIVE,
   _ffpa_attn_forward_sm100,
@@ -43,6 +46,7 @@ from ffpa_attn.cute._ffpa_bwd_sm100 import (
 from ffpa_attn.cute._utils import (
   SM100_BWD_TILE_M,
   SM100_BWD_TILE_N_DKDV,
+  _validate_sm100_arch,
 )
 from ffpa_attn.cute._dk_d512_sm100 import FFPAAttnBwdDKSm100D512
 from ffpa_attn.cute._dv_d512_sm100 import FFPAAttnBwdDVSm100D512
@@ -72,7 +76,7 @@ def _is_sm100a() -> bool:
 
 requires_sm100a = pytest.mark.skipif(
   not _is_sm100a(),
-  reason="SM100 D512 device tests require a compute capability 10.0 or 10.3 device",
+  reason="SM100 D512 device tests require compute capability 10.0 or 10.3",
 )
 
 
@@ -332,6 +336,8 @@ def test_both_kernels_are_live():
     (10, 3, 512, 512, True),
     # Explicit allowlist, not a range: unverified Blackwell minors fall back
     # until they have their own device evidence.
+    (10, 1, 512, 512, False),
+    (10, 7, 512, 512, False),
     (11, 0, 512, 512, False),
     (12, 0, 512, 512, False),
     # Other head dims stay on the SM80 Split-D fallback.
@@ -341,6 +347,8 @@ def test_both_kernels_are_live():
     (10, 0, 256, 512, False),
     (10, 3, 256, 256, False),
     (10, 3, 576, 576, False),
+    (10, 3, 512, 256, False),
+    (10, 3, 256, 512, False),
     # Hopper keeps its own specialisation.
     (9, 0, 512, 512, False),
     (8, 0, 512, 512, False),
@@ -350,6 +358,72 @@ def test_sm100_routing_predicate(major, minor, head_dim, head_dim_v, expected):
   assert _use_sm100_d512_specialized(
     major, minor, head_dim, head_dim_v
   ) is expected
+
+
+def _patch_sm100_arch_env(monkeypatch, device_arch: int, cute_arch: Arch):
+
+  class _StubDSL:
+
+    @staticmethod
+    def get_arch_enum():
+      return cute_arch
+
+  class _StubBaseDSL:
+
+    @staticmethod
+    def _get_dsl():
+      return _StubDSL
+
+  monkeypatch.setattr(_cute_utils, "_get_device_arch", lambda: device_arch)
+  monkeypatch.setattr(_cute_utils, "BaseDSL", _StubBaseDSL)
+
+
+@pytest.mark.parametrize(
+  "device_arch,cute_arch",
+  [
+    (100, Arch.sm_100a),
+    (100, Arch.sm_100f),
+    (103, Arch.sm_103a),
+    (103, Arch.sm_103f),
+    (103, Arch.sm_100f),
+  ],
+)
+def test_validate_sm100_arch_accepts_compatible_targets(
+  monkeypatch, device_arch, cute_arch
+):
+  _patch_sm100_arch_env(monkeypatch, device_arch, cute_arch)
+  assert _validate_sm100_arch() == (device_arch, cute_arch.name)
+
+
+@pytest.mark.parametrize(
+  "device_arch,cute_arch,message",
+  [
+    # Device outside the verified 10.0 / 10.3 allowlist.
+    (90, Arch.sm_90a, r"compute capability 10\.0, 10\.3"),
+    (101, Arch.sm_110a, r"compute capability 10\.0, 10\.3"),
+    (107, Arch.sm_107a, r"compute capability 10\.0, 10\.3"),
+    (110, Arch.sm_110a, r"compute capability 10\.0, 10\.3"),
+    (120, Arch.sm_120a, r"compute capability 10\.0, 10\.3"),
+    # Bare or non-SM100-family targets lack SM100 family tcgen05 support.
+    (100, Arch.sm_100, "family-specific tcgen05"),
+    (103, Arch.sm_103, "family-specific tcgen05"),
+    (100, Arch.sm_90a, "family-specific tcgen05"),
+    (103, Arch.sm_110a, "family-specific tcgen05"),
+    (103, Arch.sm_120a, "family-specific tcgen05"),
+    # Binary-incompatible SM100-family targets across minors.
+    (103, Arch.sm_100a, "cannot run a CuTeDSL binary"),
+    (100, Arch.sm_103a, "cannot run a CuTeDSL binary"),
+    (100, Arch.sm_103f, "cannot run a CuTeDSL binary"),
+    (103, Arch.sm_107a, "cannot run a CuTeDSL binary"),
+    (103, Arch.sm_107f, "cannot run a CuTeDSL binary"),
+  ],
+)
+def test_validate_sm100_arch_rejects_incompatible_targets(
+  monkeypatch, device_arch, cute_arch, message
+):
+  _patch_sm100_arch_env(monkeypatch, device_arch, cute_arch)
+  with pytest.raises(RuntimeError, match=message):
+    _validate_sm100_arch()
 
 
 #: Every frozen-contract exclusion the SM100 wrapper names, plus the call that
@@ -445,7 +519,7 @@ def test_dispatch_pairs_forward_and_backward_over_the_declared_domain(
 ):
   """Forward and backward are selected by one predicate, so they cannot split.
 
-  A D512 sm100a call that took the dedicated forward and the SM80 Split-D
+  A D512 sm100a/sm103a call that took the dedicated forward and the SM80 Split-D
   backward would disagree on causal alignment for asymmetric sequence lengths
   and produce plausible, wrong gradients.  Asserted on the dispatch decision
   rather than on a kernel class name, and in both directions, so that neither
@@ -471,7 +545,7 @@ def test_sm80_fallback_is_not_reached_for_a_d512_forward(monkeypatch):
 
   def _fail(*args, **kwargs):
     raise AssertionError(
-      "SM80 Split-D fallback was called for a D512 sm100a forward"
+      "SM80 Split-D fallback was called for a D512 sm100a/sm103a forward"
     )
 
   monkeypatch.setattr(_cute, "_ffpa_attn_forward_sm80", _fail)
@@ -489,7 +563,7 @@ def test_sm80_fallback_is_not_reached_for_a_d512_training_call(monkeypatch):
 
   def _fail(*args, **kwargs):
     raise AssertionError(
-      "SM80 Split-D backward was called for a D512 sm100a training pass"
+      "SM80 Split-D backward was called for a D512 sm100a/sm103a training pass"
     )
 
   monkeypatch.setattr(_cute, "_ffpa_attn_backward_sm80", _fail)

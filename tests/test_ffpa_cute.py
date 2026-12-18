@@ -323,11 +323,11 @@ def test_cutedsl_autograd_nonaligned_matches_sdpa(is_causal, N):
   accumulates across tiles through HBM; it keeps the regression focused on
   semantic correctness rather than bf16 round-trip noise.
 
-  The specialised D512 kernels (SM90, and SM100 on ``sm100a``) accumulate in
-  registers/TMEM and convert once in the epilogue, so they neither accept nor
-  need the override -- and they meet the same tolerance without it. The
-  dispatcher is asked which one applies rather than inferred from the device,
-  so this test keeps working as the routing changes.
+  The specialised D512 kernels (SM90, and SM100 on ``sm100a``/``sm103a``)
+  accumulate in registers/TMEM and convert once in the epilogue, so they
+  neither accept nor need the override -- and they meet the same tolerance
+  without it. The dispatcher is asked which one applies rather than inferred
+  from the device, so this test keeps working as the routing changes.
   """
   B, H, D = 1, 4, 512
 

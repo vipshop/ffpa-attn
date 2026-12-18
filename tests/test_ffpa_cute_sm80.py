@@ -140,9 +140,9 @@ def test_sm80_cutedsl_dkdv_fp32_buffer_matches_sdpa(causal):
   The override is an SM80-path property -- it widens the output buffer so that
   path's HBM cross-tile accumulation does not lose bits -- so this asserts the
   dispatcher actually selects that path instead of assuming D=512 reaches it.
-  On a device with a specialised D512 backward (sm90, or sm100a since the SM100
-  D512 port) the option is rejected by design, and there is nothing here to
-  measure.
+  On a device with a specialised D512 backward (sm90, or sm100a/sm103a since
+  the SM100 D512 port) the option is rejected by design, and there is nothing
+  here to measure.
   """
   from ffpa_attn.cute import (
     _backward_impl_for_device,
