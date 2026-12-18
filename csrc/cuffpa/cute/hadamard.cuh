@@ -35,6 +35,8 @@
 #include <cuda_fp16.h>
 #include <torch/types.h>
 
+#include <limits>
+
 namespace ffpa {
 
 // One warp per (row, kWhtWidth-block); lane l owns cols {base + l + 32*j}.
@@ -177,6 +179,32 @@ __global__ void wht_f32_rows_kernel(const float* __restrict__ input,
     dst[lane + 32 * j] = x[j] * s;
 }
 
+// Raw-pointer WHT over contiguous fp32 rows (used with arena scratch buffers).
+template <int kWidth>
+inline void apply_wht_f32_rows_raw_sm120(const float* input, float* output,
+                                         int64_t num_rows,
+                                         cudaStream_t stream) {
+  static_assert(kWidth >= 32 && kWidth % 32 == 0,
+                "wht_f32_rows requires 32-multiple width >= 32");
+  if constexpr ((kWidth & (kWidth - 1)) != 0) {
+    TORCH_CHECK(false,
+                "ffpa_attn: wht_f32_rows requires power-of-2 width, got ",
+                kWidth);
+  } else {
+    if (num_rows <= 0)
+      return;
+    TORCH_CHECK(input != nullptr && output != nullptr,
+                "ffpa_attn: wht_f32_rows null pointer");
+    constexpr int kWarpsPerBlock = 8;
+    const int64_t blocks = (num_rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "ffpa_attn: wht_f32_rows grid overflow");
+    wht_f32_rows_kernel<kWidth>
+        <<<static_cast<unsigned int>(blocks), kWarpsPerBlock * 32, 0, stream>>>(
+            input, output, static_cast<long>(num_rows));
+  }
+}
+
 // Returns the WHT-rotated copy of a contiguous fp32 tensor whose last dim
 // is kWidth (qm blocks / km heads). Feed-forward only: tiny traffic.
 template <int kWidth>
@@ -186,16 +214,11 @@ torch::Tensor apply_wht_f32_rows_sm120(const torch::Tensor& input) {
       "ffpa_attn: wht_f32_rows requires contiguous fp32 input");
   TORCH_CHECK(input.size(-1) == kWidth,
               "ffpa_attn: wht_f32_rows last dim must be ", kWidth);
-  const long num_rows = input.numel() / kWidth;
+  const int64_t num_rows = input.numel() / kWidth;
   torch::Tensor out = torch::empty_like(input);
-  if (num_rows == 0)
-    return out;
-  constexpr int kWarpsPerBlock = 8;
-  const long blocks = (num_rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
-  auto stream = at::cuda::getCurrentCUDAStream();
-  wht_f32_rows_kernel<kWidth>
-      <<<(unsigned int)blocks, kWarpsPerBlock * 32, 0, stream>>>(
-          input.data_ptr<float>(), out.data_ptr<float>(), num_rows);
+  apply_wht_f32_rows_raw_sm120<kWidth>(input.data_ptr<float>(),
+                                       out.data_ptr<float>(), num_rows,
+                                       at::cuda::getCurrentCUDAStream());
   return out;
 }
 
