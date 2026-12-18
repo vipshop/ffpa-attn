@@ -17,7 +17,7 @@ import tvm_ffi
 import cutlass
 import cutlass.utils as utils_basic
 from cutlass.base_dsl import BaseDSL
-from cutlass.base_dsl.arch import Arch
+from cutlass.base_dsl.enums import Arch
 
 MIN_SUPPORTED_HEAD_DIM = 320
 SMALL_D_MIN_SUPPORTED_HEAD_DIM = 64
@@ -37,9 +37,7 @@ SM90_BWD_TILE_N = 64
 # combination has its own target-device evidence.
 SM100_D512_HEAD_DIM = 512
 SM100_D512_MAJOR = 10
-SM100_D512_MINOR = 0
 SM100_D512_MINORS = (0, 3)
-SM100_D512_ARCH = SM100_D512_MAJOR * 10 + SM100_D512_MINOR
 SM100_D512_ARCHS = tuple(
   SM100_D512_MAJOR * 10 + minor for minor in SM100_D512_MINORS
 )
@@ -271,7 +269,7 @@ def _validate_sm90_arch() -> tuple[int, str]:
 
 
 def _validate_sm100_arch() -> tuple[int, str]:
-  """Validate that the active device and CuTeDSL target are ``sm100a``/``sm103a``.
+  """Validate active device and CuTeDSL target for SM100/SM103 D512.
 
   The D512 SM100 specialisation emits Blackwell-only ``tcgen05`` MMA with
   ``CtaGroup.TWO``, TMEM accumulators, and a cluster-scoped TMEM
@@ -286,17 +284,23 @@ def _validate_sm100_arch() -> tuple[int, str]:
       f"{SM100_D512_MAJOR}.{minor}" for minor in SM100_D512_MINORS
     )
     raise RuntimeError(
-      f"This SM100 D=512 interface requires compute capability "
+      "This SM100 D=512 interface requires compute capability "
       f"{supported} (sm100a/sm103a), got {arch}. "
       "Falls back to the generic FFPA dispatcher for other architectures."
     )
   cute_arch = BaseDSL._get_dsl().get_arch_enum()
-  if cute_arch < Arch.sm_100a:
+  if not cute_arch.is_family_of(Arch.sm_100f):
     raise RuntimeError(
-      "This SM100 D=512 path emits Blackwell sm100a instructions such as "
-      "tcgen05 MMA with CtaGroup.TWO, TMEM allocation, and 2-CTA cluster "
-      f"barriers. CuTeDSL selected {cute_arch}, but Arch.sm_100a or newer "
-      "is required."
+      "This SM100 D=512 path emits datacenter Blackwell tcgen05 "
+      "CtaGroup.TWO instructions (sm100a/sm103a or sm100f/sm103f). "
+      f"CuTeDSL selected {cute_arch}, which does not support SM100 "
+      "family-specific tcgen05 features."
+    )
+  device_cute_arch = Arch.from_string(f"sm_{arch}a")
+  if not device_cute_arch.can_run_binary_built_for(cute_arch):
+    raise RuntimeError(
+      f"Active device is {device_cute_arch}, which cannot run a CuTeDSL "
+      f"binary built for {cute_arch}."
     )
   return arch, _cute_arch_cache_key(cute_arch)
 
