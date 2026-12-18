@@ -5,7 +5,7 @@ Exposes the dense and varlen CuTeDSL entry shims used by
 
 Routing is three-way (:func:`_forward_impl_for_device` /
 :func:`_backward_impl_for_device`): the dedicated SM100 D512 path at compute
-capability exactly 10.0, the SM90 specialised path on Hopper, and the SM80
+capability 10.0 or 10.3, the SM90 specialised path on Hopper, and the SM80
 Split-D implementation as the cross-architecture fallback.
 
 The CuTeDSL kernels in :mod:`ffpa_attn.cute._ffpa_fwd_sm80`,
@@ -37,7 +37,7 @@ from ._utils import (
   SM90_SUPPORTED_HEAD_DIM,
   SM100_D512_HEAD_DIM,
   SM100_D512_MAJOR,
-  SM100_D512_MINOR,
+  SM100_D512_MINORS,
   _decode_custom_op_window,
   _encode_optional_int_for_custom_op,
   _validate_max_seqlen_for_cu_seqlens,
@@ -139,9 +139,9 @@ def cute_forward_available(device: Optional[torch.device] = None) -> bool:
   """Return whether the CuTeDSL forward kernel can run on ``device``.
 
   CuTeDSL forward takes the dedicated Blackwell path at compute capability
-  exactly 10.0 with ``head_dim == head_dim_v == 512``, the Hopper specialised
+  10.0 or 10.3 with ``head_dim == head_dim_v == 512``, the Hopper specialised
   path on SM90 for ``head_dim <= 512``, and the SM80 Ampere Split-D path for
-  every other supported architecture (SM80/SM89, SM103/SM120, ...) and for any
+  every other supported architecture (SM80/SM89, SM110/SM120, ...) and for any
   ``head_dim > 512``. Other backend constraints (head_dim ceiling,
   dtype, no mask/dropout) are enforced per-call by
   :func:`_require_cute_supported`; this only checks the device-level
@@ -175,10 +175,10 @@ def cute_backward_available(device: Optional[torch.device] = None) -> bool:
   """Whether the CuTeDSL backward kernel can run on ``device``.
 
   Mirrors :func:`cute_forward_available`, and the routing it mirrors is the
-  same predicate the forward uses: compute capability exactly 10.0 with
+  same predicate the forward uses: compute capability 10.0 or 10.3 with
   ``head_dim == head_dim_v == 512`` takes the dedicated Blackwell backward,
   SM90 keeps the existing Hopper specialised backward for ``head_dim <= 512``,
-  and every other supported architecture (SM80/SM89, SM103/SM120, ...) and
+  and every other supported architecture (SM80/SM89, SM110/SM120, ...) and
   every ``head_dim > 512`` uses the SM80 Ampere Split-D backward as a fallback.
   """
   if not torch.cuda.is_available():
@@ -195,7 +195,7 @@ def _cute_device_capability(device: torch.device) -> tuple[int, int]:
   """Return ``(major, minor)`` for ``device``, or the SM90 default.
 
   Kept as one helper because the SM100 routing predicate needs the *minor*
-  as well: the dedicated D512 path claims compute capability 10.0 exactly,
+  as well: the dedicated D512 path claims compute capability 10.0 and 10.3,
   not the whole Blackwell family.
   """
   if device.type == "cuda" and torch.cuda.is_available():
@@ -227,17 +227,19 @@ def _use_sm100_d512_specialized(
 ) -> bool:
   """Return ``True`` when the SM100 dedicated D512 forward should be used.
 
-  An exact specialisation, not a range. The kernel emits ``tcgen05`` MMA
+  An explicit allowlist, not a range. The kernel emits ``tcgen05`` MMA
   with ``CtaGroup.TWO``, TMEM accumulators, and a cluster-scoped TMEM
-  deallocation protocol built for a ``(2, 1, 1)`` cluster on ``sm100a``;
-  none of that carries to another Blackwell minor without its own evidence.
-  So SM103/SM110/SM120, every head_dim other than exactly 512, and a cleared
-  ``SM100_D512_KERNEL_LIVE`` all keep using the SM80 Split-D fallback. Being
-  the only such seam, the switch moves the forward and backward together.
+  deallocation protocol built for a ``(2, 1, 1)`` cluster on datacenter
+  Blackwell (``sm100a`` / ``sm103a``, verified on B200, B300 and GB300);
+  none of that carries to unrelated Blackwell minors without their own
+  evidence. So SM110/SM120, every head_dim other than exactly 512, and a
+  cleared ``SM100_D512_KERNEL_LIVE`` all keep using the SM80 Split-D
+  fallback. Being the only such seam, the switch moves the forward and
+  backward together.
   """
   return (
     SM100_D512_KERNEL_LIVE and major == SM100_D512_MAJOR
-    and minor == SM100_D512_MINOR and head_dim == SM100_D512_HEAD_DIM
+    and minor in SM100_D512_MINORS and head_dim == SM100_D512_HEAD_DIM
     and head_dim_v == SM100_D512_HEAD_DIM
   )
 
@@ -261,9 +263,9 @@ def _backward_impl_for_device(
   device: torch.device, head_dim: int, head_dim_v: int
 ):
   # Reads the *minor* as well, like the forward, because the SM100 D512 path
-  # is an exact specialisation for compute capability 10.0. Selecting on the
-  # major alone would hand SM103/SM110 a kernel built for sm100a's cluster and
-  # TMEM protocol.
+  # is an explicit allowlist for compute capabilities 10.0 and 10.3. Selecting
+  # on the major alone would hand SM110/SM120 a kernel built for sm100a/sm103a's
+  # cluster and TMEM protocol.
   major, minor = _cute_device_capability(device)
   if major < 8:
     raise NotImplementedError(

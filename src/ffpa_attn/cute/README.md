@@ -121,13 +121,13 @@ ffpa_attn_func(backend='cutedsl')
         forward  → _ffpa_attn_forward_cute  (__init__.py)
                     └── torch.ops.ffpa_attn._fwd_cute
                           └── _forward_impl_for_device(...)
-                                ├── _ffpa_attn_forward_sm100   (CC 10.0, D == Dv == 512)
+                                ├── _ffpa_attn_forward_sm100   (CC 10.0 / 10.3, D == Dv == 512)
                                 ├── _ffpa_attn_forward_sm90
                                 └── _ffpa_attn_forward_sm80
         backward → _ffpa_attn_backward_cute  (__init__.py)
                     └── torch.ops.ffpa_attn._bwd_cute
                           └── _backward_impl_for_device(...)
-                                ├── _ffpa_attn_backward_sm100  (CC 10.0, D == Dv == 512)
+                                ├── _ffpa_attn_backward_sm100  (CC 10.0 / 10.3, D == Dv == 512)
                                 ├── _ffpa_attn_backward_sm90
                                 └── _ffpa_attn_backward_sm80
 
@@ -139,12 +139,12 @@ ffpa_attn_varlen_func(...)
 
 The forward routing rule, in order:
 
-- compute capability **exactly `10.0`** (`sm100a`) with `head_dim == head_dim_v
-  == 512` uses the dedicated Blackwell 2-CTA `tcgen05` path. The equality test
-  is deliberate: the kernel emits `CtaGroup.TWO` MMA, TMEM accumulators, and a
-  cluster-scoped TMEM deallocation protocol, none of which is compatible across
-  Blackwell minors, so `SM103`/`SM120` keep the documented fallback until they
-  have their own device evidence.
+- compute capability **`10.0` or `10.3`** (`sm100a` / `sm103a`) with
+  `head_dim == head_dim_v == 512` uses the dedicated Blackwell 2-CTA `tcgen05`
+  path. The allowlist is deliberate: the kernel emits `CtaGroup.TWO` MMA, TMEM
+  accumulators, and a cluster-scoped TMEM deallocation protocol, none of which
+  is guaranteed compatible across unrelated Blackwell minors, so `SM110`/`SM120`
+  keep the documented fallback until they have their own device evidence.
 - `major == 9` and symmetric `head_dim <= 512` uses the SM90 specialised path.
 - Every other supported architecture and every larger supported dense head-dim
   uses the SM80 generic Split-D path.
@@ -213,7 +213,7 @@ functions are the stable internal contract for this package.
 
 | Constraint | Detail |
 |---|---|
-| **GPU** | Device-level gate is `sm >= 80`. CC 10.0 gets the dedicated D512 forward, SM90 gets specialised kernels, other supported archs use the SM80 fallback. |
+| **GPU** | Device-level gate is `sm >= 80`. CC 10.0 and 10.3 get the dedicated D512 path, SM90 gets specialised kernels, other supported archs use the SM80 fallback. |
 | **SM100 dedicated range** | Forward **and** backward, `head_dim == head_dim_v == 512`, dense `[B, N, H, 512]` or packed varlen `[T, H, 512]` with **both** `cu_seqlens`, fp16/bf16, causal (bottom-right aligned per sequence) or non-causal, MHA/GQA/MQA via zero-stride broadcast. Per-sequence `Lq` and `Lk` are independent, `Lq = 0` and `Lk = 0` are legal, and rows with no legal key produce `O = 0` / `LSE = -inf` forward and exactly zero gradient backward. |
 | **Dense head dim** | `320 <= D <= cute_max_supported_head_dim()`. Today that ceiling is `1024` via the SM80 fallback. |
 | **SM90 specialised range** | `320 <= D <= 512` with symmetric q/k/v head-dim. |
@@ -233,7 +233,7 @@ Any ineligible call surfaces `NotImplementedError`, `TypeError`, or
 
 ## Blackwell status
 
-**CC 10.0 (`sm100a`, B200) has a real dedicated D512 forward *and* backward** — see
+**CC 10.0 / 10.3 (`sm100a` / `sm103a`, B200 / B300 / GB300) have a real dedicated D512 forward *and* backward** — see
 `_fwd_d512_sm100.py` and the routing rule above. It is a `tcgen05` 2-CTA kernel
 with TMEM accumulators and cluster-native barriers, not a relaxed Hopper path.
 Each kernel's own file header states its tile ownership, execution agents,

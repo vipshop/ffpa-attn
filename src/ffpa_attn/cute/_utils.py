@@ -30,15 +30,19 @@ SM90_BWD_TILE_M = 64
 SM90_BWD_TILE_N = 64
 
 # SM100 (Blackwell) ENVIRONMENT VARIABLES
-# The dedicated SM100 forward is an *exact* specialisation, not a range: it
-# only claims head_dim == head_dim_v == 512 on compute capability 10.0
-# (sm100a).  SM103/SM110/SM120 and every other head_dim stay on the
-# documented SM80 Split-D fallback until that combination has its own
-# target-device evidence.
+# The dedicated SM100 D512 path is an *exact* specialisation, not a range: it
+# only claims head_dim == head_dim_v == 512 on verified datacenter Blackwell
+# compute capabilities (10.0 / sm100a and 10.3 / sm103a).  SM110/SM120 and
+# every other head_dim stay on the documented SM80 Split-D fallback until that
+# combination has its own target-device evidence.
 SM100_D512_HEAD_DIM = 512
 SM100_D512_MAJOR = 10
 SM100_D512_MINOR = 0
+SM100_D512_MINORS = (0, 3)
 SM100_D512_ARCH = SM100_D512_MAJOR * 10 + SM100_D512_MINOR
+SM100_D512_ARCHS = tuple(
+  SM100_D512_MAJOR * 10 + minor for minor in SM100_D512_MINORS
+)
 # Q-direction tile shared by the three SM100 D512 backward kernels.  It also
 # sizes the padded statistics buffers, so the wrapper and the kernels must
 # agree on it (asserted by tests/test_ffpa_cute_sm100.py).
@@ -267,20 +271,23 @@ def _validate_sm90_arch() -> tuple[int, str]:
 
 
 def _validate_sm100_arch() -> tuple[int, str]:
-  """Validate that the active device and CuTeDSL target are ``sm100a``.
+  """Validate that the active device and CuTeDSL target are ``sm100a``/``sm103a``.
 
   The D512 SM100 specialisation emits Blackwell-only ``tcgen05`` MMA with
   ``CtaGroup.TWO``, TMEM accumulators, and a cluster-scoped TMEM
   deallocation protocol.  None of that is forward- or backward-compatible
-  across Blackwell minors, so this gate is an equality test on compute
-  capability 10.0 rather than a ``>=`` range: SM103 and newer reach the
-  documented SM80 Split-D fallback until they have their own evidence.
+  across unrelated Blackwell minors, so this gate checks an explicit allowlist
+  of verified datacenter Blackwell compute capabilities (10.0 and 10.3) rather
+  than a ``>=`` range: SM110/SM120 keep the documented SM80 Split-D fallback.
   """
   arch = _get_device_arch()
-  if arch != SM100_D512_ARCH:
+  if arch not in SM100_D512_ARCHS:
+    supported = ", ".join(
+      f"{SM100_D512_MAJOR}.{minor}" for minor in SM100_D512_MINORS
+    )
     raise RuntimeError(
       f"This SM100 D=512 interface requires compute capability "
-      f"{SM100_D512_MAJOR}.{SM100_D512_MINOR} (sm100a), got {arch}. "
+      f"{supported} (sm100a/sm103a), got {arch}. "
       "Falls back to the generic FFPA dispatcher for other architectures."
     )
   cute_arch = BaseDSL._get_dsl().get_arch_enum()
