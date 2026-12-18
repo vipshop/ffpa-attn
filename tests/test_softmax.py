@@ -21,13 +21,14 @@ def _ex2(inputs: cute.Tensor, outputs: cute.Tensor):
   _ex2_kernel(inputs, outputs).launch(grid=(1, 1, 1), block=(32, 1, 1))
 
 
-def test_ex2_emulation_compiles_for_sm100():
+@pytest.mark.parametrize("gpu_arch", ["sm_100a", "sm_103a"])
+def test_ex2_emulation_compiles_for_sm100(gpu_arch):
   """Trace the real helper so removed dependency APIs fail on any host."""
   tensor = cute.runtime.make_fake_tensor(
     cutlass.Float32, (64, ), stride=(1, ), assumed_align=16
   )
   assert cute.compile(
-    _ex2, tensor, tensor, options="--gpu-arch sm_100a"
+    _ex2, tensor, tensor, options=f"--gpu-arch {gpu_arch}"
   ) is not None
 
 
