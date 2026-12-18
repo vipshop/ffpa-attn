@@ -27,6 +27,7 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/device_kernel.h>
 
+#include "device_info.h"
 #include "../fp8/input_layout.cuh"
 #include "../gemm.cuh"
 
@@ -387,7 +388,8 @@ inline void launch_fp4_delta_s_cute_sm120(const T* qm, const T* k, const T* qkm,
                                           int Mb, int Nkv, int Nkv_pad,
                                           int d_og, cudaStream_t stream,
                                           const ffpa_fp8::Fp8InputLayout& L,
-                                          int causal = 0, int q_start_row = 0) {
+                                          int causal, int q_start_row,
+                                          int device) {
   using namespace cute;
   constexpr int kChunk = 64;
   constexpr int kStages = 3;
@@ -416,8 +418,7 @@ inline void launch_fp4_delta_s_cute_sm120(const T* qm, const T* k, const T* qkm,
   constexpr int smem = kSmemAB > kSmemAcc ? kSmemAB : kSmemAcc;
   auto kernel = delta_s_cute_kernel<T, kHeadDim, kStages, decltype(tma_a),
                                     decltype(tma_b)>;
-  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                       smem);
+  ffpa::ffpa_set_dynamic_smem_once(kernel, smem, device);
   const int tc = Nkv_pad / 128;
   const int m_tiles = (Mb + 127) / 128;
   dim3 grid(tc, Nb * Nh * m_tiles);
@@ -430,7 +431,10 @@ inline void launch_fp4_delta_s_sm120(
     const T* qm, const T* k, const T* qkm, float* ds, int Nb, int Nh, int Nh_kv,
     int Mb, int Nkv, int Nkv_pad, int d_og, cudaStream_t stream,
     const ffpa_fp8::Fp8InputLayout* Lkv = nullptr, int causal = 0,
-    int q_start_row = 0) {
+    int q_start_row = 0, int device = -1) {
+  if (device < 0) {
+    ffpa::detail::check_cuda(cudaGetDevice(&device), "cudaGetDevice");
+  }
   // nullptr keeps the historical BHND addressing (bh*Nkv*d_og plane base).
   const ffpa_fp8::Fp8InputLayout L =
       Lkv ? *Lkv
@@ -441,7 +445,7 @@ inline void launch_fp4_delta_s_sm120(
   if (kDChunks >= 4 || Mb >= 32 || (Mb >= 16 && Nkv_pad >= 4096)) {
     launch_fp4_delta_s_cute_sm120<T, kHeadDim>(qm, k, qkm, ds, Nb, Nh, Nh_kv,
                                                Mb, Nkv, Nkv_pad, d_og, stream,
-                                               L, causal, q_start_row);
+                                               L, causal, q_start_row, device);
     return;
   }
   const int tc = Nkv_pad / 128;
@@ -452,8 +456,8 @@ inline void launch_fp4_delta_s_sm120(
   constexpr int kSmemAB = 2 * 128 * 72 * (int)sizeof(T);
   constexpr int kSmemAcc = 128 * 136 * 4;
   constexpr int smem = kSmemAB > kSmemAcc ? kSmemAB : kSmemAcc;
-  cudaFuncSetAttribute(delta_s_wmma_kernel<T, kHeadDim>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  ffpa::ffpa_set_dynamic_smem_once(delta_s_wmma_kernel<T, kHeadDim>, smem,
+                                   device);
   delta_s_wmma_kernel<T, kHeadDim><<<grid, 256, smem, stream>>>(
       qm, k, qkm, ds, Nh, Nh_kv, Mb, Nkv, Nkv_pad, d_og, L);
 }
