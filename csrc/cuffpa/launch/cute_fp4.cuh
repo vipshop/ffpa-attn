@@ -14,10 +14,11 @@ void launch_cute_fwd_persist_d_fp4_sm120(
     double softmax_scale, int q_start_row = 0, bool fp4_hadamard = false,
     int fp4_pv_mm_type = 0, bool fp4_smooth_v = false) {
   (void)kStage;  // kStages (3, or 2 at D=256) fixed by the fp4 traits
-  auto prop = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(prop->major == 12,
+  const ffpa::FfpaDeviceInfo& dev_info =
+      ffpa::ffpa_get_device_info(Q.get_device());
+  TORCH_CHECK(dev_info.major == 12,
               "ffpa_attn: the NVFP4 path requires an sm_120 device, got sm_",
-              prop->major, prop->minor);
+              dev_info.major, dev_info.minor);
   const bool pv_fp8 = fp4_pv_mm_type == 1;
   TORCH_CHECK(fp4_pv_mm_type == 0 || fp4_pv_mm_type == 1,
               "ffpa_attn: fp4_pv_mm_type must be 0 (fp4) or 1 (fp8)");
@@ -32,11 +33,14 @@ void launch_cute_fwd_persist_d_fp4_sm120(
     const auto dispatch_p = [&](auto pv_c) {
       constexpr bool kPv = decltype(pv_c)::value;
       if constexpr (!kPv || kHeadDim <= 192) {
-        int max_smem_optin = 0;
-        cudaDeviceGetAttribute(&max_smem_optin,
-                               cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                               Q.get_device());
-        const int dyn_limit = max_smem_optin - 256;
+        if (attn_bias.numel() == 0) {
+          launch_cute_fwd_persist_d_fp4_sm120_v<kDataType, kHeadDim, kPv, 0, 0,
+                                                0>(
+              Q, K, V, O, attn_bias, softmax_lse, causal, softmax_scale,
+              q_start_row, fp4_hadamard, fp4_smooth_v);
+          return;
+        }
+        const int dyn_limit = dev_info.max_smem_optin - 256;
         // PC-0-5-pd: a mode-0 demote (fp32 dense tile over budget / an
         // unaligned mask ptr) puts the in-loop per-element gmem loads on a
         // load-sensitive race window (fp4-specific; TMA tile modes immune).
@@ -144,21 +148,24 @@ void launch_cute_fwd_split_d_fp4_sm120(
   (void)kStage;  // kStages (3/3) fixed by the fp4 split_d traits
   TORCH_CHECK(fp4_pv_mm_type == 0 || fp4_pv_mm_type == 1,
               "ffpa_attn: fp4_pv_mm_type must be 0 (fp4) or 1 (fp8)");
-  auto prop = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(prop->major == 12,
+  const ffpa::FfpaDeviceInfo& dev_info =
+      ffpa::ffpa_get_device_info(Q.get_device());
+  TORCH_CHECK(dev_info.major == 12,
               "ffpa_attn: the NVFP4 path requires an sm_120 device, got sm_",
-              prop->major, prop->minor);
+              dev_info.major, dev_info.minor);
   if constexpr (kHeadDim % 64 == 0 && kHeadDim > 256 && kHeadDim < 768) {
-    const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
     // Runtime dispatch over the variant tags (single-source plan, see
     // fp4_split_d_bias_plan); the variant body re-checks the tags.
     const auto dispatch_p = [&](auto pv_c) {
       constexpr bool kPv = decltype(pv_c)::value;
-      int max_smem_optin = 0;
-      cudaDeviceGetAttribute(&max_smem_optin,
-                             cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                             Q.get_device());
-      const int dyn_limit = max_smem_optin - 256;
+      if (attn_bias.numel() == 0) {
+        launch_cute_fwd_split_d_fp4_sm120_v<kDataType, kHeadDim, kPv, 0, 0, 0>(
+            Q, K, V, O, attn_bias, softmax_lse, causal, softmax_scale,
+            q_start_row, fp4_hadamard, fp4_smooth_v);
+        return;
+      }
+      const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
+      const int dyn_limit = dev_info.max_smem_optin - 256;
       FfpaBiasTilePlan plan;
       if (bias.ptr != nullptr)
         plan = ffpa::fp4_split_d_bias_plan<kDataType, kHeadDim, kPv>(
@@ -222,29 +229,26 @@ void launch_cute_fwd_split_d_m4n2_fp4_sm120(
               "ffpa_attn: fp4_pv_mm_type=fp8 supports persist_d (D<=192) "
               "and split_d (256<D<768) only, got split_d m4n2 D=",
               kHeadDim);
-  auto prop = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(prop->major == 12,
+  const ffpa::FfpaDeviceInfo& dev_info =
+      ffpa::ffpa_get_device_info(Q.get_device());
+  TORCH_CHECK(dev_info.major == 12,
               "ffpa_attn: the NVFP4 path requires an sm_120 device, got sm_",
-              prop->major, prop->minor);
+              dev_info.major, dev_info.minor);
   if constexpr (kHeadDim % 64 == 0 && kHeadDim >= 768 && kHeadDim <= 1024) {
     // Runtime dispatch over the variant tags (single-source plan, see
     // fp4_m4n2_bias_plan); regular builds always land on mode 0 (PC-0-5)
     // or no-bias, mode 2 exists only in debug builds.
-    const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
-    const int bias_on = bias.ptr != nullptr ? 1 : 0;
-    if (!bias_on) {
+    if (attn_bias.numel() == 0) {
       launch_cute_fwd_split_d_m4n2_fp4_sm120_v<kDataType, kHeadDim, false, 0, 0,
                                                0>(
           Q, K, V, O, attn_bias, softmax_lse, causal, softmax_scale,
           q_start_row, fp4_hadamard, fp4_smooth_v);
       return;
     }
-    int max_smem_optin = 0;
-    cudaDeviceGetAttribute(&max_smem_optin,
-                           cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                           Q.get_device());
+    const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
     FfpaBiasTilePlan plan = ffpa::fp4_m4n2_bias_plan<kDataType, kHeadDim>(
-        bias, Q.size(0), Q.size(1), Q.size(2), K.size(2), max_smem_optin - 256);
+        bias, Q.size(0), Q.size(1), Q.size(2), K.size(2),
+        dev_info.max_smem_optin - 256);
     if (plan.mode == 2) {
 #ifdef ENABLE_FFPA_FP4_BUILD_DEBUG
       // mode 2 is a debug-only tag (PC-0-5); the f=1 variant additionally

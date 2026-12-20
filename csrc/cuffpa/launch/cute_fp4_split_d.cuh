@@ -83,14 +83,22 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
                                       cutlass::half_t, cutlass::bfloat16_t>;
   using Traits = ffpa_fp4::FFPAAttnCuTeSplitDFP4Traits<
       ElementO, kHeadDim, kBr, kBc, kQKDChunk, kVDChunk, 3, 3, kPvMxfp8>;
-  const FfpaBiasParams bias = ffpa_bias_params_of(attn_bias, Q, K);
-  const int bias_on = bias.ptr != nullptr ? 1 : 0;
+  const int dev_id = Q.get_device();
+  const ffpa::FfpaDeviceInfo& dev_info = ffpa::ffpa_get_device_info(dev_id);
+  FfpaBiasParams bias{};
+  int bias_on = 0;
+  if constexpr (kBiasOn != 0) {
+    bias = ffpa_bias_params_of(attn_bias, Q, K);
+    bias_on = bias.ptr != nullptr ? 1 : 0;
+  } else {
+    TORCH_CHECK(attn_bias.numel() == 0, "ffpa_attn: fp4 split_d D=", kHeadDim,
+                " variant tag mismatch (expected no bias)");
+  }
   using Element = typename Traits::Element;
   using ElementSF = typename Traits::ElementSF;
   using ElementPV = typename Traits::ElementPV;
   using ElementSFV = typename Traits::ElementSFV;
   using BlkScaledConfigV = typename Traits::BlkScaledConfigV;
-  auto prop = at::cuda::getCurrentDeviceProperties();
   using SmemLayoutQ = typename Traits::SmemLayoutQ;
   using SmemLayoutK = typename Traits::SmemLayoutK;
   using SmemLayoutVt = typename Traits::SmemLayoutVt;
@@ -228,7 +236,8 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
         reinterpret_cast<const kDataType*>(qm_h.data_ptr()), k_ptr,
         reinterpret_cast<const kDataType*>(qkm.data_ptr()),
         delta_s.data_ptr<float>(), Nb, Nh, Nh_kv, Mb, Nkv, Nkv_pad,
-        static_cast<int>(K.size(3)), stream, &Lkv);
+        static_cast<int>(K.size(3)), stream, &Lkv, /*causal=*/0,
+        /*q_start_row=*/0, dev_id);
   }
 
   const long total_q_pad = (long)Nb * Nh * Nq_pad;
@@ -306,18 +315,18 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
               "ffpa_attn: q_start_row must be in [0, Nq)");
   TORCH_CHECK(q_start_row % kBr == 0,
               "ffpa_attn: q_start_row must be a multiple of kBr=128");
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int max_smem_optin = dev_info.max_smem_optin;
   // PC-0-1 bias tile plan: single-source helper (the wrapper dispatch
   // calls it too); the tags below must match or the CHECK fires.
   const int dyn_limit = max_smem_optin - 256;
-  FfpaBiasTilePlan bias_plan;
-  if (bias.ptr != nullptr) {
-    FfpaBiasParams bias_p{bias.ptr,      bias.dtype,    bias.stride_b,
-                          bias.stride_h, bias.stride_m, bias.stride_n};
-    bias_plan = ffpa::fp4_split_d_bias_plan<kDataType, kHeadDim, kPvMxfp8>(
-        bias_p, Nb, Nh, Nq, Nkv, dyn_limit);
+  FfpaBiasTilePlan bias_plan{};
+  if constexpr (kBiasOn != 0) {
+    if (bias.ptr != nullptr) {
+      FfpaBiasParams bias_p{bias.ptr,      bias.dtype,    bias.stride_b,
+                            bias.stride_h, bias.stride_m, bias.stride_n};
+      bias_plan = ffpa::fp4_split_d_bias_plan<kDataType, kHeadDim, kPvMxfp8>(
+          bias_p, Nb, Nh, Nq, Nkv, dyn_limit);
+    }
   }
   TORCH_CHECK(kBiasOn == bias_on &&
                   kBiasPlanMode == (bias_on ? bias_plan.mode : 0) &&
@@ -334,13 +343,14 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
                ? (long long)(Nkv + kBc - 1) / kBc * kBc * bias_plan.elem_size
                : bias_plan.tile_bytes(kBr, kBc, (m == 2) ? 2 : 1);
   };
-  const int kSmemBytesBias = (int)(((long long)kSmemBytes + 15) & ~15) +
-                             (int)bias_bytes_of(bias_plan.mode);
+  const int kSmemBytesBias =
+      (int)(((long long)kSmemBytes + 15) & ~15) +
+      (kBiasOn == 0 ? 0 : (int)bias_bytes_of(bias_plan.mode));
   TORCH_CHECK(kSmemBytesBias <= dyn_limit,
               "ffpa_attn: fp4 split_d D=", kHeadDim, " needs ", kSmemBytesBias,
               "B smem, device opt-in allows ", dyn_limit,
               " (static reserved 256B)");
-  const auto make_tma_bias = [&](auto b4_c) {
+  [[maybe_unused]] const auto make_tma_bias = [&](auto b4_c) {
     constexpr int kBias4B = decltype(b4_c)::value;
     constexpr int bias_cols = kBc * (kBias4B ? 2 : 1);
     // Row-broadcast plane is the real [m_total, Nkv]; demoted/dummy cases
@@ -362,10 +372,19 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
     auto sB = Layout<Shape<_1, Int<bias_cols>>, Stride<Int<bias_cols>, _1>>{};
     return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
   };
-  [[maybe_unused]] auto tma_bias_r16 =
-      make_tma_bias(std::integral_constant<int, 0>{});
-  [[maybe_unused]] auto tma_bias_r32 =
-      make_tma_bias(std::integral_constant<int, 1>{});
+  // NOTES: CUtensorMap is a device-independent 64B host POD struct (no CUDA
+  // handle/allocation), so caching the dummy descriptor once avoids 2x
+  // cuTensorMapEncodeTiled per bias-free forward and is CUDA-Graph safe.
+  [[maybe_unused]] const auto get_dummy_tma_bias_r16 = []() -> const auto& {
+    static const auto kDummy = [] {
+      auto gB = make_tensor(make_gmem_ptr(&kBiasDummyAnchor),
+                            make_shape(int64_t{1}, int64_t{kBc}),
+                            make_stride(int64_t{kBc}, _1{}));
+      auto sB = Layout<Shape<_1, Int<kBc>>, Stride<Int<kBc>, _1>>{};
+      return make_tma_copy(SM90_TMA_LOAD{}, gB, sB, shape(sB), _1{});
+    }();
+    return kDummy;
+  };
   TORCH_CHECK(kSmemBytes <= max_smem_optin,
               "ffpa_attn: fp4 split_d D=", kHeadDim, " needs ", kSmemBytes,
               "B smem, device opt-in allows ", max_smem_optin);
@@ -376,19 +395,17 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
   const int mb = (Nq - q_start_row + kBr - 1) / kBr;
   const int total_work = mb * Nb * Nh;
   const int num_ctas =
-      causal ? total_work : std::min(total_work, prop->multiProcessorCount);
+      causal ? total_work : std::min(total_work, dev_info.sm_count);
   const dim3 grid(num_ctas, 1, 1);
-  const auto launch_with = [&](auto bias_tag, auto tma_bias_sel, auto mode_c,
-                               auto b4_c) {
+  const auto launch_with = [&](auto bias_tag, const auto& tma_bias_sel,
+                               auto mode_c, auto b4_c) {
+    using TmaBiasSel = std::decay_t<decltype(tma_bias_sel)>;
     auto kernel = ffpa_fp4::split_d_fwd_cute_fp4_sm120<
         Traits, ElementO, decltype(tma_q), decltype(tma_k), decltype(tma_v),
         decltype(tma_o), decltype(tma_sfq), decltype(tma_sfk),
-        decltype(tma_sfvt), decltype(tma_ds), decltype(tma_bias_sel),
-        kBiasPlanMode, kBias4BytesPerElem, kBiasOn>;
-    TORCH_CHECK(cudaFuncSetAttribute(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    kSmemBytesBias) == cudaSuccess,
-                "ffpa_attn: fp4 split_d smem opt-in failed for D=", kHeadDim);
+        decltype(tma_sfvt), decltype(tma_ds), TmaBiasSel, kBiasPlanMode,
+        kBias4BytesPerElem, kBiasOn>;
+    ffpa::ffpa_set_dynamic_smem_once(kernel, kSmemBytesBias, dev_id);
     kernel<<<grid, block, kSmemBytesBias, stream>>>(
         tma_q, tma_k, tma_v, tma_o, tma_sfq, tma_sfk, tma_sfvt, tma_ds,
         tma_bias_sel, O_ptr, softmax_lse_ptr,
@@ -402,25 +419,22 @@ void launch_cute_fwd_split_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
   };
   // Compile-time pinned variant: only this tag's kernel table instantiates.
   if constexpr (kBiasOn == 0) {
-    launch_with(std::integral_constant<int, 0>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 0>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   } else if constexpr (kBiasPlanMode == 2) {
-    if constexpr (kBias4BytesPerElem == 1)
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r32,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 1>{});
-    else
-      launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
-                  std::integral_constant<int, 2>{},
-                  std::integral_constant<int, 0>{});
+    constexpr int kB4 = (kBias4BytesPerElem == 1) ? 1 : 0;
+    auto tma_bias_r = make_tma_bias(std::integral_constant<int, kB4>{});
+    launch_with(std::integral_constant<int, 1>{}, tma_bias_r,
+                std::integral_constant<int, 2>{},
+                std::integral_constant<int, kB4>{});
   } else if constexpr (kBiasPlanMode == 3) {
     // Resident-vector path: no bias TMA (dummy desc), runtime dtype only.
-    launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 1>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 3>{},
                 std::integral_constant<int, 0>{});
   } else {
-    launch_with(std::integral_constant<int, 1>{}, tma_bias_r16,
+    launch_with(std::integral_constant<int, 1>{}, get_dummy_tma_bias_r16(),
                 std::integral_constant<int, 0>{},
                 std::integral_constant<int, 0>{});
   }
