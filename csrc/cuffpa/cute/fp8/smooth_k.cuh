@@ -133,7 +133,8 @@ __global__ void kv_mean_finalize_kernel(const float* __restrict__ partials,
     const float m = s * inv_n;
     if (km)
       km[static_cast<long>(bh) * D + d] = static_cast<Element>(m);
-    km_f32[static_cast<long>(bh) * D + d] = m;
+    if (km_f32)
+      km_f32[static_cast<long>(bh) * D + d] = m;
   }
 }
 

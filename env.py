@@ -1696,7 +1696,7 @@ with r in {0, 1}. See `_fp16_impl_variants` in `env.py`.
       "(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,"
       " const ffpa_fp8::Fp8InputLayout&, const ffpa_fp8::Fp8InputLayout&,"
       " const ffpa_fp8::Fp8InputLayout&, int, int, int, int, int, int,"
-      " int, int, int, bool, bool, bool, bool, float, bool, cudaStream_t)"
+      " int, int, int, bool, bool, bool, bool, float, bool, cudaStream_t, bool)"
     )
     combos = []
     seen = set()

@@ -130,22 +130,21 @@ void persist_d_fp8_sm89_variant(
   // f16 inst_buf stays in range (kBc*448*2.25 <= 65504 for kBc=64).
   const float v_r = v_per_channel ? 2.25f : 448.0f;
   const bool reorg_free = true;
+  const bool need_lse = softmax_lse.numel() > 0;
   const ffpa_fp8::Fp8QuantizedInputs qi =
       ffpa_fp8::prepare_fp8_inputs<kDataType, kBr, kBc, kHeadDim, kQKInt8>(
           Q, K, V, Lq, Lkv, Lv, Nb, Nh, Nh_kv, Nq, Nkv, n_rb_q, n_rb_kv,
           Nkv_pad, D_og, fp8_smooth_k, qk_per_thread, v_per_channel,
-          v_smooth_mean, v_r, reorg_free, stream);
+          v_smooth_mean, v_r, reorg_free, stream, need_lse);
 
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(
-      &max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, Q.get_device());
+  const int dev_id = Q.get_device();
+  const int max_smem_optin = ffpa::ffpa_get_device_info(dev_id).max_smem_optin;
   const int dyn_limit = max_smem_optin - 256;
   TORCH_CHECK(kSmemBytes <= dyn_limit,
               "ffpa_attn: fp8 sm89 persist_d D=", kHeadDim, " needs ",
               kSmemBytes, "B smem, device opt-in allows ", dyn_limit);
 
-  float* softmax_lse_ptr =
-      softmax_lse.numel() > 0 ? softmax_lse.data_ptr<float>() : nullptr;
+  float* softmax_lse_ptr = need_lse ? softmax_lse.data_ptr<float>() : nullptr;
   auto O_ptr = reinterpret_cast<ElementO*>(O.data_ptr());
   const dim3 block(kNumThreads, 1, 1);
   TORCH_CHECK(q_start_row >= 0 && q_start_row < Nq,
@@ -160,17 +159,15 @@ void persist_d_fp8_sm89_variant(
         ffpa_fp8::persist_d_fwd_cute_fp8_sm89<Traits, ElementO, kHasAttnBias,
                                               decltype(qk_pt_c)::value,
                                               decltype(v_pc_c)::value>;
-    cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         kSmemBytes);
+    ffpa::ffpa_set_dynamic_smem_once(k, kSmemBytes, dev_id);
     k<<<grid, block, kSmemBytes, stream>>>(
-        reinterpret_cast<ElementQK*>(qi.q8.data_ptr()),
-        reinterpret_cast<ElementQK*>(qi.k8.data_ptr()),
-        reinterpret_cast<Element*>(qi.vt8.data_ptr()), O_ptr, softmax_lse_ptr,
-        qi.q_scale.data_ptr<float>(), qi.k_scale.data_ptr<float>(),
-        qi.v_scale.data_ptr<float>(), Nq, Nkv, Nh, Nh_kv, n_rb_q, n_rb_kv,
-        scale, Tc, causal, Nkv_pad, q_start_row, qi.km_f32_ptr, qi.vm_kernel,
-        bias.ptr, bias.dtype, bias.stride_b, bias.stride_h, bias.stride_m,
-        bias.stride_n);
+        reinterpret_cast<ElementQK*>(qi.q8_ptr),
+        reinterpret_cast<ElementQK*>(qi.k8_ptr),
+        reinterpret_cast<Element*>(qi.vt8_ptr), O_ptr, softmax_lse_ptr,
+        qi.q_scale_ptr, qi.k_scale_ptr, qi.v_scale_ptr, Nq, Nkv, Nh, Nh_kv,
+        n_rb_q, n_rb_kv, scale, Tc, causal, Nkv_pad, q_start_row, qi.km_f32_ptr,
+        qi.vm_kernel, bias.ptr, bias.dtype, bias.stride_b, bias.stride_h,
+        bias.stride_m, bias.stride_n);
   };
   if (qk_per_thread) {
     if (v_per_channel)

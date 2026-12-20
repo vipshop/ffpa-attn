@@ -14,18 +14,25 @@
 #include "cute/fp8/quantize_fp8.cuh"
 #include "cute/fp8/smooth_k.cuh"
 #include "cute/fp8/smooth_v.cuh"
+#include "device_info.h"
 #include "native/utils.cuh"
 
 namespace ffpa_fp8 {
 
 struct Fp8QuantizedInputs {
-  torch::Tensor q8, k8, vt8;
-  torch::Tensor q_scale, k_scale, v_scale;
-  // Smooth-K mean tensors keep the storage alive; empty when !smooth_k.
-  torch::Tensor km, km_f32;
-  // Per-channel V mean; empty unless v_per_channel.
-  torch::Tensor vm;
-  // Kernel-facing pointers (null when the corresponding pass is off).
+  // NOTES: Single 128B-aligned backing workspace owning all internal scratch
+  // buffers (q8, k8, vt8, q/k/v scales, smooth-K/V partials & means). All raw
+  // pointers below are non-owning views valid for the lifetime of `workspace`
+  // (released on scope exit; CUDA-Graph & multi-stream safe).
+  torch::Tensor workspace;
+  void* q8_ptr = nullptr;
+  void* k8_ptr = nullptr;
+  __nv_fp8_e4m3* vt8_ptr = nullptr;
+  float* q_scale_ptr = nullptr;
+  float* k_scale_ptr = nullptr;
+  float* v_scale_ptr = nullptr;
+  // Kernel-facing pointers (null when the corresponding pass is off or
+  // softmax_lse is not requested).
   const float* km_f32_ptr = nullptr;
   const float* vm_kernel = nullptr;
 };
@@ -38,123 +45,140 @@ Fp8QuantizedInputs prepare_fp8_inputs(
     const Fp8InputLayout& Lv, int Nb, int Nh, int Nh_kv, int Nq, int Nkv,
     int n_rb_q, int n_rb_kv, int Nkv_pad, int D_og, bool smooth_k,
     bool qk_per_thread, bool v_per_channel, bool v_smooth_mean, float v_r,
-    bool reorg_free, cudaStream_t stream) {
-  auto opts_qk = torch::TensorOptions()
-                     .dtype(kQKInt8 ? torch::kChar : torch::kFloat8_e4m3fn)
-                     .device(Q.device());
-  auto opts_u8 =
-      torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(Q.device());
-  auto opts_f32 =
-      torch::TensorOptions().dtype(torch::kFloat32).device(Q.device());
-  torch::Tensor q8 = torch::empty({Nb, Nh, Nq, kHeadDim}, opts_qk);
-  torch::Tensor k8 = torch::empty({Nb, Nh_kv, Nkv, kHeadDim}, opts_qk);
-  torch::Tensor vt8 = torch::empty({Nb, Nh_kv, kHeadDim, Nkv_pad}, opts_u8);
+    bool reorg_free, cudaStream_t stream, bool need_lse = true) {
+  ffpa::FfpaScratchArena arena;
+  const int64_t bh_q = static_cast<int64_t>(Nb) * Nh;
+  const int64_t bh_kv = static_cast<int64_t>(Nb) * Nh_kv;
   // Per-thread QK: the Q quantize block is fixed at 128 rows (64
   // scale/block) for every variant -- m4n2's kBr=64 only sizes the
   // attention tile -- while K follows kBc (4 scale/block).
   const int n_rb_q_quant = ffpa::utils::div_ceil(Nq, 128);
-  torch::Tensor q_scale = torch::empty(
-      {Nb * Nh, qk_per_thread ? n_rb_q_quant * 64 : n_rb_q}, opts_f32);
-  torch::Tensor k_scale = torch::empty(
-      {Nb * Nh_kv, qk_per_thread ? n_rb_kv * 4 : n_rb_kv}, opts_f32);
-  // Per-channel V (along D): v_scale is (bh, D) for per-channel, (bh,
-  // n_rb_kv) for per-block. v_scale_quant feeds the first per-block
-  // quantize pass; per-channel overwrites vt8/v_scale afterwards.
-  torch::Tensor v_scale = v_per_channel
-                              ? torch::empty({Nb * Nh_kv, kHeadDim}, opts_f32)
-                              : torch::empty({Nb * Nh_kv, n_rb_kv}, opts_f32);
-  torch::Tensor v_scale_quant =
-      v_per_channel ? torch::empty({Nb * Nh_kv, n_rb_kv}, opts_f32) : v_scale;
+  const int64_t q_scale_cols =
+      qk_per_thread ? static_cast<int64_t>(n_rb_q_quant) * 64 : n_rb_q;
+  const int64_t k_scale_cols =
+      qk_per_thread ? static_cast<int64_t>(n_rb_kv) * 4 : n_rb_kv;
 
-  torch::Tensor km, km_f32, km_partials;
-  const kDataType* km_ptr = nullptr;
-  const float* km_f32_ptr = nullptr;
+  const int64_t off_q8 = arena.reserve(bh_q * Nq * kHeadDim);
+  const int64_t off_k8 = arena.reserve(bh_kv * Nkv * kHeadDim);
+  const int64_t off_vt8 = arena.reserve(bh_kv * kHeadDim * Nkv_pad);
+  const int64_t off_q_scale = arena.reserve_elems<float>(bh_q * q_scale_cols);
+  const int64_t off_k_scale = arena.reserve_elems<float>(bh_kv * k_scale_cols);
+  // Per-channel V (along D): v_scale is (bh, D) for per-channel, (bh,
+  // n_rb_kv) for per-block.
+  const int64_t off_v_scale =
+      arena.reserve_elems<float>(bh_kv * (v_per_channel ? kHeadDim : n_rb_kv));
+
+  int64_t off_km = -1;
+  int64_t off_km_f32 = -1;
+  int64_t off_km_partials = -1;
+  if (smooth_k) {
+    const int mean_chunks = (Nkv + kMeanRowsPerChunk - 1) / kMeanRowsPerChunk;
+    off_km = arena.reserve_elems<kDataType>(bh_kv * kHeadDim);
+    // km_f32 is only consumed by smooth_k_qk_dot for LSE correction.
+    if (need_lse)
+      off_km_f32 = arena.reserve_elems<float>(bh_kv * kHeadDim);
+    off_km_partials =
+        arena.reserve_elems<float>(bh_kv * mean_chunks * kHeadDim);
+  }
+
+  int64_t off_v_partials_max = -1;
+  int64_t off_v_partials_sum = -1;
+  int64_t off_v_partials_min = -1;
+  int64_t off_vm = -1;
+  if (v_per_channel) {
+    const int stats_chunks =
+        (Nkv + kVStatsRowsPerChunk - 1) / kVStatsRowsPerChunk;
+    off_v_partials_max =
+        arena.reserve_elems<float>(bh_kv * stats_chunks * kHeadDim);
+    if (v_smooth_mean) {
+      off_v_partials_sum =
+          arena.reserve_elems<float>(bh_kv * stats_chunks * kHeadDim);
+      off_v_partials_min =
+          arena.reserve_elems<float>(bh_kv * stats_chunks * kHeadDim);
+      off_vm = arena.reserve_elems<float>(bh_kv * kHeadDim);
+    }
+  }
+
+  const auto opts_u8 =
+      torch::TensorOptions().dtype(torch::kUInt8).device(Q.device());
+  torch::Tensor workspace = torch::empty({arena.total_bytes}, opts_u8);
+  uint8_t* const base = workspace.data_ptr<uint8_t>();
+
+  void* q8_ptr = ffpa::FfpaScratchArena::ptr_at<void>(base, off_q8);
+  void* k8_ptr = ffpa::FfpaScratchArena::ptr_at<void>(base, off_k8);
+  auto* vt8_ptr = ffpa::FfpaScratchArena::ptr_at<__nv_fp8_e4m3>(base, off_vt8);
+  float* q_scale_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_q_scale);
+  float* k_scale_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_k_scale);
+  float* v_scale_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_v_scale);
+  // Per-channel V skips per-block VT quantize (skip_vt=true), so v_scale_quant
+  // is never written on that path.
+  float* v_scale_quant_ptr = v_per_channel ? nullptr : v_scale_ptr;
+
+  kDataType* km_ptr = ffpa::FfpaScratchArena::ptr_at<kDataType>(base, off_km);
+  float* km_f32_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_km_f32);
+  float* km_partials_ptr =
+      ffpa::FfpaScratchArena::ptr_at<float>(base, off_km_partials);
+
   const kDataType* q_ptr = reinterpret_cast<const kDataType*>(Q.data_ptr());
   const kDataType* k_ptr = reinterpret_cast<const kDataType*>(K.data_ptr());
   const kDataType* v_ptr = reinterpret_cast<const kDataType*>(V.data_ptr());
+
   if (smooth_k) {
     // Custom two-stage column mean (~50us) replacing at::mean + fp32 cast
-    // (~85us); emits the in-dtype mean and its fp32 copy in one pass.
-    const int mean_chunks = (Nkv + kMeanRowsPerChunk - 1) / kMeanRowsPerChunk;
-    km = torch::empty({Nb * Nh_kv, kHeadDim}, K.options());
-    km_f32 = torch::empty({Nb * Nh_kv, kHeadDim}, opts_f32);
-    km_partials = torch::empty({Nb * Nh_kv, mean_chunks, kHeadDim}, opts_f32);
-    km_ptr = reinterpret_cast<const kDataType*>(km.data_ptr());
-    km_f32_ptr = km_f32.data_ptr<float>();
-    launch_kv_mean_sm120<kDataType, kHeadDim>(
-        k_ptr, reinterpret_cast<kDataType*>(km.data_ptr()),
-        km_f32.data_ptr<float>(), km_partials.data_ptr<float>(), Nb, Nh_kv, Nkv,
-        D_og, stream, &Lkv);
+    // (~85us); emits the in-dtype mean and (when need_lse) its fp32 copy.
+    launch_kv_mean_sm120<kDataType, kHeadDim>(k_ptr, km_ptr, km_f32_ptr,
+                                              km_partials_ptr, Nb, Nh_kv, Nkv,
+                                              D_og, stream, &Lkv);
   }
   if (qk_per_thread) {
     launch_quantize_fp8_perthread_qk_sm120<kDataType, kBr, kBc, kHeadDim,
                                            kQKInt8>(
-        q_ptr, k_ptr, v_ptr, q8.data_ptr(), k8.data_ptr(),
-        reinterpret_cast<__nv_fp8_e4m3*>(vt8.data_ptr()),
-        q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),
-        v_scale_quant.data_ptr<float>(), Nb, Nh, Nh_kv, Nq, Nkv, Nkv_pad, D_og,
-        Lq, Lkv, stream, km_ptr, reorg_free, v_per_channel, &Lv);
+        q_ptr, k_ptr, v_ptr, q8_ptr, k8_ptr, vt8_ptr, q_scale_ptr, k_scale_ptr,
+        v_scale_quant_ptr, Nb, Nh, Nh_kv, Nq, Nkv, Nkv_pad, D_og, Lq, Lkv,
+        stream, km_ptr, reorg_free, v_per_channel, &Lv);
   } else {
     launch_quantize_fp8_sm120<kDataType, kBr, kBc, kHeadDim, kQKInt8>(
-        q_ptr, k_ptr, v_ptr, q8.data_ptr(), k8.data_ptr(),
-        reinterpret_cast<__nv_fp8_e4m3*>(vt8.data_ptr()),
-        q_scale.data_ptr<float>(), k_scale.data_ptr<float>(),
-        v_scale_quant.data_ptr<float>(), Nb, Nh, Nh_kv, Nq, Nkv, Nkv_pad, D_og,
-        Lq, Lkv, stream, km_ptr, reorg_free, v_per_channel, &Lv);
+        q_ptr, k_ptr, v_ptr, q8_ptr, k8_ptr, vt8_ptr, q_scale_ptr, k_scale_ptr,
+        v_scale_quant_ptr, Nb, Nh, Nh_kv, Nq, Nkv, Nkv_pad, D_og, Lq, Lkv,
+        stream, km_ptr, reorg_free, v_per_channel, &Lv);
   }
 
   // Per-channel V (sage-style): re-quantize V with per-D scale via coalesced
   // stats + quantize/transpose. smooth_v uses sum/max/min for the residual
-  // amax; otherwise only max(abs(V)) is needed. Overwrites per-block vt8/scale.
-  torch::Tensor vm, v_partials_sum, v_partials_max, v_partials_min;
-  float* vm_ptr = nullptr;
+  // amax; otherwise only max(abs(V)) is needed.
+  float* vm_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_vm);
   if (v_per_channel) {
-    const int stats_chunks =
-        (Nkv + kVStatsRowsPerChunk - 1) / kVStatsRowsPerChunk;
-    if (v_smooth_mean) {
-      v_partials_sum =
-          torch::empty({Nb * Nh_kv, stats_chunks, kHeadDim}, opts_f32);
-      v_partials_min =
-          torch::empty({Nb * Nh_kv, stats_chunks, kHeadDim}, opts_f32);
-      vm = torch::empty({Nb * Nh_kv, kHeadDim}, opts_f32);
-      vm_ptr = vm.data_ptr<float>();
-    } else {
-      v_partials_sum = torch::empty({0}, opts_f32);
-      v_partials_min = torch::empty({0}, opts_f32);
-      vm = torch::empty({0}, opts_f32);
-    }
-    v_partials_max =
-        torch::empty({Nb * Nh_kv, stats_chunks, kHeadDim}, opts_f32);
+    float* v_partials_sum_ptr =
+        ffpa::FfpaScratchArena::ptr_at<float>(base, off_v_partials_sum);
+    float* v_partials_max_ptr =
+        ffpa::FfpaScratchArena::ptr_at<float>(base, off_v_partials_max);
+    float* v_partials_min_ptr =
+        ffpa::FfpaScratchArena::ptr_at<float>(base, off_v_partials_min);
     if (v_smooth_mean) {
       launch_quantize_fp8_vt_perchannel_sm120<kDataType, kBr, kBc, kHeadDim,
                                               true>(
-          v_ptr, reinterpret_cast<__nv_fp8_e4m3*>(vt8.data_ptr()),
-          v_scale.data_ptr<float>(), vm_ptr, v_partials_sum.data_ptr<float>(),
-          v_partials_max.data_ptr<float>(), v_partials_min.data_ptr<float>(),
-          Nb, Nh_kv, Nkv, Nkv_pad, stream, D_og, v_r, reorg_free, &Lv);
+          v_ptr, vt8_ptr, v_scale_ptr, vm_ptr, v_partials_sum_ptr,
+          v_partials_max_ptr, v_partials_min_ptr, Nb, Nh_kv, Nkv, Nkv_pad,
+          stream, D_og, v_r, reorg_free, &Lv);
     } else {
       launch_quantize_fp8_vt_perchannel_sm120<kDataType, kBr, kBc, kHeadDim,
                                               false>(
-          v_ptr, reinterpret_cast<__nv_fp8_e4m3*>(vt8.data_ptr()),
-          v_scale.data_ptr<float>(), vm_ptr, v_partials_sum.data_ptr<float>(),
-          v_partials_max.data_ptr<float>(), v_partials_min.data_ptr<float>(),
-          Nb, Nh_kv, Nkv, Nkv_pad, stream, D_og, v_r, reorg_free, &Lv);
+          v_ptr, vt8_ptr, v_scale_ptr, nullptr, nullptr, v_partials_max_ptr,
+          nullptr, Nb, Nh_kv, Nkv, Nkv_pad, stream, D_og, v_r, reorg_free, &Lv);
     }
   }
 
-  Fp8QuantizedInputs out;
-  out.q8 = q8;
-  out.k8 = k8;
-  out.vt8 = vt8;
-  out.q_scale = q_scale;
-  out.k_scale = k_scale;
-  out.v_scale = v_scale;
-  out.km = km;
-  out.km_f32 = km_f32;
-  out.vm = vm;
-  out.km_f32_ptr = km_f32_ptr;
-  out.vm_kernel = v_smooth_mean ? vm_ptr : nullptr;
-  return out;
+  return Fp8QuantizedInputs{
+      .workspace = std::move(workspace),
+      .q8_ptr = q8_ptr,
+      .k8_ptr = k8_ptr,
+      .vt8_ptr = vt8_ptr,
+      .q_scale_ptr = q_scale_ptr,
+      .k_scale_ptr = k_scale_ptr,
+      .v_scale_ptr = v_scale_ptr,
+      .km_f32_ptr = km_f32_ptr,
+      .vm_kernel = v_smooth_mean ? vm_ptr : nullptr,
+  };
 }
 
 }  // namespace ffpa_fp8

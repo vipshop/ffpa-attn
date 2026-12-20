@@ -38,7 +38,7 @@ void ffpa_fwd_fp8(const FfpaFwdParams& p) {
   // The non-sm89 route is the sm_120 TMA family (hard-bound: traits use
   // Blackwell atoms); reject earlier devices loudly instead of dying on a
   // cubin load with a misleading no-kernel-image error.
-  TORCH_CHECK(on_sm89 || at::cuda::getCurrentDeviceProperties()->major >= 12,
+  TORCH_CHECK(on_sm89 || ffpa_get_device_info(p.Q.get_device()).major >= 12,
               "ffpa_attn: the CUTE_TMA_FP8_SM_120 family requires an sm_120 "
               "device; use the CUTE_FP8_SM_89 hint on sm_89");
 #if defined(ENABLE_FFPA_FP8_BUILD_DEBUG) && defined(ENABLE_FFPA_TMA_EXT)
