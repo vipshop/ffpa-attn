@@ -1,10 +1,16 @@
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <tuple>
+
+#include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
+#include <torch/library.h>
 #include <torch/types.h>
 
-#include <ATen/cuda/CUDAContext.h>
-#include <stdexcept>
-
 #include "backend.h"
+#include "device_info.h"
 
 #ifdef ENABLE_FFPA_CUDA_IMPL
 #include "generated/fwd_decls.h"
@@ -124,15 +130,6 @@ void ffpa_attn_forward(
   const int stages_i = static_cast<int>(stages);
   const int causal_i = static_cast<int>(causal);
 
-  if (softmax_lse.numel() == 0) {
-    const int B = Q.size(0);
-    const int Nh_q = Q.size(1);
-    const int Nq = Q.size(2);
-    softmax_lse = torch::empty(
-        {B, Nh_q, Nq},
-        torch::TensorOptions().dtype(torch::kFloat32).device(Q.device()));
-  }
-
   // head_dim pad: non-32-multiple D (e.g. 120) pads up to the next compiled
   // head_dim to hit a compiled kernel. Works for persist_d (D_pad<=224),
   // split_d M8N1 (224<D_pad<768) and split_d M4N2 (D_pad>=768).
@@ -146,6 +143,9 @@ void ffpa_attn_forward(
   // are zero). Dispatch goes through the generated
   // ffpa_attn_fwd_*_d(..., head_dim_pad) helper, which throws a clean error
   // if head_dim_pad was not compiled.
+  // NOTES: All CuTe families natively guard `softmax_lse != nullptr`, and
+  // dispatch/native_fp16.cuh materializes LSE on demand when empty, so an
+  // empty softmax_lse skips unused [B, Nh_q, Nq] allocation on inference.
   const int head_dim_og = Q.size(3);
   const int head_dim_pad = (head_dim_og + 31) & ~31;
   const auto pad_backend = ffpa::get_backend_impl_hint();
@@ -170,9 +170,9 @@ void ffpa_attn_forward(
   // Mirror the cuffpa launcher's dispatch: a tma hint only runs the native
   // TMA kernel on sm90+; below that (or without the TMA ext) it falls back
   // to the CUTE sm80 path, which uses the 32-align pad instead.
-  auto prop_pad = at::cuda::getCurrentDeviceProperties();
   const bool is_native_tma =
-      pad_backend == ffpa::CudaBackendImpl::TMA && prop_pad->major >= 9;
+      pad_backend == ffpa::CudaBackendImpl::TMA &&
+      ffpa::ffpa_get_device_info(Q.get_device()).major >= 9;
 #else
   const bool is_native_tma = false;
 #endif
@@ -390,4 +390,229 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("CUDA_QUANT_SPLIT_D_AVAILABLE") = py::bool_(false);
 #endif
   m.attr("CUDA_BWD_AVAILABLE") = py::bool_(false);
+}
+
+// ============================================================================
+// C++ TORCH_LIBRARY registration (Inductor / torch.compile zero-Python-bounce)
+// ============================================================================
+namespace {
+
+// Process-wide immutable 0-element CPU placeholder for absent attn_bias.
+// NOTES: Every downstream entry guards on attn_bias.numel() != 0 before
+// touching device/dtype/data_ptr. Using a 0-byte CPU non-owning view holds
+// zero CUDA or allocator resources (safe during CUDA Graph capture and immune
+// to CUDA driver teardown at process exit).
+const at::Tensor& empty_bias_placeholder() {
+  static const at::Tensor kEmpty = at::from_blob(
+      nullptr, {0}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+  return kEmpty;
+}
+
+// Zero-dispatcher [B, N, H, D] -> [B, H, N, D] non-owning view for internal
+// launcher dispatch (never returned to Python or seen by autograd).
+at::Tensor transpose_12_view(const at::Tensor& t) {
+  const auto sizes = t.sizes();
+  const auto strides = t.strides();
+  const int64_t new_sizes[4] = {sizes[0], sizes[2], sizes[1], sizes[3]};
+  const int64_t new_strides[4] = {strides[0], strides[2], strides[1],
+                                  strides[3]};
+  auto impl = t.getIntrusivePtr()->shallow_copy_and_detach(
+      /*version_counter=*/0, /*allow_tensor_metadata_change=*/false);
+  impl->set_sizes_and_strides(new_sizes, new_strides);
+  return at::Tensor(std::move(impl));
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_common(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    const std::optional<at::Tensor>& attn_bias_opt, int64_t impl_hint,
+    int64_t stages, int64_t acc, int64_t causal, double softmax_scale,
+    double dropout_p, int64_t philox_seed, int64_t philox_offset,
+    bool fp8_smooth_k, bool fp8_smooth_v, int64_t fp8_q_quant_method,
+    int64_t fp8_k_quant_method, int64_t fp8_v_quant_method,
+    int64_t fp8_pv_acc_type, int64_t fp8_qk_mm_type, bool fp8_hybrid,
+    int64_t fp8_hybrid_n_early, bool fp4_hybrid, int64_t fp4_hybrid_n_early,
+    bool fp8_hadamard, bool fp4_hadamard, int64_t fp4_pv_mm_type,
+    bool fp4_smooth_v, int64_t tensor_layout, bool return_lse) {
+  TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda(),
+              "ffpa_attn: Q, K, V must be CUDA tensors");
+  TORCH_CHECK(Q.device() == K.device() && Q.device() == V.device(),
+              "ffpa_attn: Q, K, V must be on the same CUDA device");
+  TORCH_CHECK(
+      K.scalar_type() == Q.scalar_type() && V.scalar_type() == Q.scalar_type(),
+      "ffpa_attn: Q, K, V must share the same dtype");
+  TORCH_CHECK(Q.dim() == 4 && K.dim() == 4 && V.dim() == 4,
+              "ffpa_attn: Q, K, V must be 4-D tensors");
+  TORCH_CHECK(tensor_layout == 0 || tensor_layout == 1,
+              "ffpa_attn: tensor_layout must be 0 (NHD) or 1 (HND), got ",
+              tensor_layout);
+
+  const c10::cuda::CUDAGuard device_guard(Q.device());
+  const at::Tensor& attn_bias =
+      (attn_bias_opt.has_value() && attn_bias_opt->defined())
+          ? *attn_bias_opt
+          : empty_bias_placeholder();
+
+  // NHD (tensor_layout == 0): allocate contiguous [B, N, H, D] O_out directly
+  // and pass zero-copy BHND transpose views to the C++ launcher, avoiding
+  // caller-side empty_strided + trailing permute and ATen dispatcher
+  // roundtrips.
+  const bool is_nhd = (tensor_layout == 0);
+  const int64_t B = Q.size(0);
+  const int64_t Nh = is_nhd ? Q.size(2) : Q.size(1);
+  const int64_t Nq = is_nhd ? Q.size(1) : Q.size(2);
+  at::Tensor O_out(at::detail::empty_cuda(Q.sizes(), Q.scalar_type(),
+                                          Q.device(), std::nullopt));
+  const at::Tensor Q_in = is_nhd ? transpose_12_view(Q) : Q;
+  const at::Tensor K_in = is_nhd ? transpose_12_view(K) : K;
+  const at::Tensor V_in = is_nhd ? transpose_12_view(V) : V;
+  const at::Tensor O_in = is_nhd ? transpose_12_view(O_out) : O_out;
+
+  at::Tensor softmax_lse(
+      return_lse
+          ? at::detail::empty_cuda({B, Nh, Nq}, at::ScalarType::Float,
+                                   Q.device(), std::nullopt)
+          // Fresh 0-element CUDA tensor (0 GPU bytes, opcheck alias-safe).
+          : at::detail::empty_cuda({0}, at::ScalarType::Float, Q.device(),
+                                   std::nullopt));
+
+  const ffpa::ScopedBackendImplHint hint_guard(static_cast<int>(impl_hint));
+  ffpa_attn_forward(Q_in, K_in, V_in, attn_bias, O_in, softmax_lse, stages, acc,
+                    causal, softmax_scale, dropout_p, philox_seed,
+                    philox_offset, fp8_smooth_k, fp8_smooth_v,
+                    fp8_q_quant_method, fp8_k_quant_method, fp8_v_quant_method,
+                    fp8_pv_acc_type, fp8_qk_mm_type, fp8_hybrid,
+                    fp8_hybrid_n_early, fp4_hybrid, fp4_hybrid_n_early,
+                    fp8_hadamard, fp4_hadamard, fp4_pv_mm_type, fp4_smooth_v);
+
+  return std::make_tuple(std::move(O_out), std::move(softmax_lse));
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_meta_common(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    int64_t tensor_layout, bool return_lse) {
+  TORCH_CHECK(
+      K.scalar_type() == Q.scalar_type() && V.scalar_type() == Q.scalar_type(),
+      "ffpa_attn: Q, K, V must share the same dtype");
+  TORCH_CHECK(Q.dim() == 4 && K.dim() == 4 && V.dim() == 4,
+              "ffpa_attn: Q, K, V must be 4-D tensors");
+  TORCH_CHECK(tensor_layout == 0 || tensor_layout == 1,
+              "ffpa_attn: tensor_layout must be 0 (NHD) or 1 (HND), got ",
+              tensor_layout);
+  const auto sizes = Q.sym_sizes();
+  at::Tensor O_out = at::empty_symint(sizes, Q.options());
+  const c10::SymInt B = sizes[0];
+  const c10::SymInt Nh = (tensor_layout == 0) ? sizes[2] : sizes[1];
+  const c10::SymInt Nq = (tensor_layout == 0) ? sizes[1] : sizes[2];
+  at::Tensor softmax_lse =
+      return_lse ? at::empty_symint({B, Nh, Nq},
+                                    Q.options().dtype(at::ScalarType::Float))
+                 : at::empty({0}, Q.options().dtype(at::ScalarType::Float));
+  return std::make_tuple(std::move(O_out), std::move(softmax_lse));
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_v2_impl(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    const std::optional<at::Tensor>& attn_bias_opt, int64_t impl_hint,
+    int64_t stages, int64_t acc, int64_t causal, double softmax_scale,
+    double dropout_p, int64_t philox_seed, int64_t philox_offset,
+    bool fp8_smooth_k, bool fp8_smooth_v, int64_t fp8_q_quant_method,
+    int64_t fp8_k_quant_method, int64_t fp8_v_quant_method,
+    int64_t fp8_pv_acc_type, int64_t fp8_qk_mm_type, bool fp8_hybrid,
+    int64_t fp8_hybrid_n_early, bool fp4_hybrid, int64_t fp4_hybrid_n_early,
+    bool fp8_hadamard, bool fp4_hadamard, int64_t fp4_pv_mm_type,
+    bool fp4_smooth_v, int64_t tensor_layout, bool return_lse) {
+  TORCH_CHECK(impl_hint >= 0 && impl_hint <= ffpa::kCudaBackendImplMax,
+              "ffpa_attn: invalid impl_hint ", impl_hint);
+  return ffpa_attn_fwd_cuda_common(
+      Q, K, V, attn_bias_opt, impl_hint, stages, acc, causal, softmax_scale,
+      dropout_p, philox_seed, philox_offset, fp8_smooth_k, fp8_smooth_v,
+      fp8_q_quant_method, fp8_k_quant_method, fp8_v_quant_method,
+      fp8_pv_acc_type, fp8_qk_mm_type, fp8_hybrid, fp8_hybrid_n_early,
+      fp4_hybrid, fp4_hybrid_n_early, fp8_hadamard, fp4_hadamard,
+      fp4_pv_mm_type, fp4_smooth_v, tensor_layout, return_lse);
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_v2_meta(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    const std::optional<at::Tensor>&, int64_t impl_hint, int64_t, int64_t,
+    int64_t, double, double, int64_t, int64_t, bool, bool, int64_t, int64_t,
+    int64_t, int64_t, int64_t, bool, int64_t, bool, int64_t, bool, bool,
+    int64_t, bool, int64_t tensor_layout, bool return_lse) {
+  TORCH_CHECK(impl_hint >= 0 && impl_hint <= ffpa::kCudaBackendImplMax,
+              "ffpa_attn: invalid impl_hint ", impl_hint);
+  return ffpa_attn_fwd_cuda_meta_common(Q, K, V, tensor_layout, return_lse);
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_legacy_impl(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    const at::Tensor& attn_bias, int64_t stages, int64_t acc, int64_t causal,
+    double softmax_scale, double dropout_p, int64_t philox_seed,
+    int64_t philox_offset, bool fp8_smooth_k, bool fp8_smooth_v,
+    int64_t fp8_q_quant_method, int64_t fp8_k_quant_method,
+    int64_t fp8_v_quant_method, int64_t fp8_pv_acc_type, int64_t fp8_qk_mm_type,
+    bool fp8_hybrid, int64_t fp8_hybrid_n_early, bool fp4_hybrid,
+    int64_t fp4_hybrid_n_early, bool fp8_hadamard, bool fp4_hadamard,
+    int64_t fp4_pv_mm_type, bool fp4_smooth_v, int64_t tensor_layout) {
+  return ffpa_attn_fwd_cuda_common(
+      Q, K, V, std::optional<at::Tensor>(attn_bias), /*impl_hint=*/-1, stages,
+      acc, causal, softmax_scale, dropout_p, philox_seed, philox_offset,
+      fp8_smooth_k, fp8_smooth_v, fp8_q_quant_method, fp8_k_quant_method,
+      fp8_v_quant_method, fp8_pv_acc_type, fp8_qk_mm_type, fp8_hybrid,
+      fp8_hybrid_n_early, fp4_hybrid, fp4_hybrid_n_early, fp8_hadamard,
+      fp4_hadamard, fp4_pv_mm_type, fp4_smooth_v, tensor_layout,
+      /*return_lse=*/true);
+}
+
+std::tuple<at::Tensor, at::Tensor> ffpa_attn_fwd_cuda_legacy_meta(
+    const at::Tensor& Q, const at::Tensor& K, const at::Tensor& V,
+    const at::Tensor&, int64_t, int64_t, int64_t, double, double, int64_t,
+    int64_t, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
+    int64_t, bool, int64_t, bool, bool, int64_t, bool, int64_t tensor_layout) {
+  return ffpa_attn_fwd_cuda_meta_common(Q, K, V, tensor_layout,
+                                        /*return_lse=*/true);
+}
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(ffpa_attn, m) {
+  m.def(
+      "_fwd_cuda_v2("
+      "Tensor q, Tensor k, Tensor v, Tensor? attn_bias, "
+      "int impl_hint, int stages, int acc, int causal, "
+      "float softmax_scale, float dropout_p, int philox_seed, int "
+      "philox_offset, "
+      "bool fp8_smooth_k, bool fp8_smooth_v, "
+      "int fp8_q_quant_method, int fp8_k_quant_method, int fp8_v_quant_method, "
+      "int fp8_pv_acc_type, int fp8_qk_mm_type, "
+      "bool fp8_hybrid, int fp8_hybrid_n_early, "
+      "bool fp4_hybrid, int fp4_hybrid_n_early, "
+      "bool fp8_hadamard, bool fp4_hadamard, "
+      "int fp4_pv_mm_type, bool fp4_smooth_v, "
+      "int tensor_layout=1, bool return_lse=False"
+      ") -> (Tensor o, Tensor softmax_lse)");
+  m.def(
+      "_fwd_cuda("
+      "Tensor q, Tensor k, Tensor v, Tensor attn_bias, "
+      "int stages, int acc, int causal, "
+      "float softmax_scale, float dropout_p, int philox_seed, int "
+      "philox_offset, "
+      "bool fp8_smooth_k, bool fp8_smooth_v, "
+      "int fp8_q_quant_method, int fp8_k_quant_method, int fp8_v_quant_method, "
+      "int fp8_pv_acc_type, int fp8_qk_mm_type, "
+      "bool fp8_hybrid, int fp8_hybrid_n_early, "
+      "bool fp4_hybrid, int fp4_hybrid_n_early, "
+      "bool fp8_hadamard, bool fp4_hadamard, "
+      "int fp4_pv_mm_type, bool fp4_smooth_v, "
+      "int tensor_layout=1"
+      ") -> (Tensor o, Tensor softmax_lse)");
+}
+
+TORCH_LIBRARY_IMPL(ffpa_attn, CUDA, m) {
+  m.impl("_fwd_cuda_v2", &ffpa_attn_fwd_cuda_v2_impl);
+  m.impl("_fwd_cuda", &ffpa_attn_fwd_cuda_legacy_impl);
+}
+
+TORCH_LIBRARY_IMPL(ffpa_attn, Meta, m) {
+  m.impl("_fwd_cuda_v2", &ffpa_attn_fwd_cuda_v2_meta);
+  m.impl("_fwd_cuda", &ffpa_attn_fwd_cuda_legacy_meta);
 }
