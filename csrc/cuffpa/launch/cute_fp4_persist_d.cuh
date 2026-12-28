@@ -247,9 +247,12 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
     km_rot_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_km_rot);
     qm_rot_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_qm_rot);
 
+    // 1/16 uniform subsample mean of K (km only enters softmax-shift and LSE
+    // corrections, both exact for any km); keep full-row mean under fused_wht.
     ffpa_fp8::launch_kv_mean_sm120<kDataType, kHeadDim>(
         k_ptr, km_h_ptr, km_f32_ptr, mean_partials_ptr, Nb, Nh_kv, Nkv,
-        static_cast<int>(K.size(3)), stream, &Lkv);
+        static_cast<int>(K.size(3)), stream, &Lkv,
+        (Nkv >= 4096 && !fused_wht) ? 16 : 1);
     if (fused_wht) {
       ffpa::apply_wht_f32_rows_raw_sm120<kHeadDim>(km_f32_ptr, km_rot_ptr,
                                                    bh_kv, stream);
@@ -604,14 +607,12 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
   float* softmax_lse_ptr = need_lse ? softmax_lse.data_ptr<float>() : nullptr;
   auto O_ptr = reinterpret_cast<ElementO*>(O.data_ptr());
   const dim3 block(kNumThreads, 1, 1);
-  // Grid dispatch - NOT two kernel variants: the kernel's strided work loop
-  // degenerates to one iteration per CTA when gridDim.x == total_work (see
-  // the scheduling contract comment in fp4/sm_120/persist_d.cuh). Dense
-  // works are long (Tc tiles each) and benefit from the persistent grid
-  // (pipeline overlap across works); causal works average half the tiles
-  // with many short ones, where the per-work epilogue_done -> Q TMA round
-  // trip dominates, so give each work its own CTA and let the HW scheduler
-  // load-balance instead.
+  // Grid dispatch: causal uses one work per CTA (num_ctas == total_work) to
+  // avoid tail-wave straggler imbalance from works = (k * num_ctas + r) and
+  // balance variable causal lengths; dense keeps a persistent grid of at
+  // most sm_count CTAs so the next work's Q/K prefetch overlaps the current
+  // epilogue (isolated A/B: dense persistent is ~1.1-1.6% faster at small
+  // total_work such as Nq=1024 and ~0.1-0.4% faster at large dense).
   const int mb = (Nq - q_start_row + kBr - 1) / kBr;
   const int total_work = mb * Nb * Nh;
   const int num_ctas =
@@ -649,16 +650,18 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
         bias_plan.mode != 0 ? bias_plan.m_total : (long long)1,
         lpt_heads_per_sec);
   };
-  // Bias tags select the kernel table; no-bias additionally has default and
-  // opt-in scheduling variants so the default does not pay LPT decode cost.
+  // Bias tags select the kernel table; no-bias selects between the default
+  // and LPT-capable scheduling tags. LPT is default-on for causal
+  // (non-persistent grid): it only permutes independent works and stays
+  // bitwise-identical, and helps load-balance variable causal work lengths.
+  // FFPA_FP4_CAUSAL_LPT=0 opts back into the plain bh-outer schedule.
   if constexpr (kBiasOn == 0) {
     const auto& dummy_r16 =
         get_dummy_tma_bias(std::integral_constant<int, 0>{});
-    // Per-launch read only when causal is active (LPT is a no-op for dense).
     bool lpt_opt_in = false;
     if (causal) {
       const char* lpt_env = getenv("FFPA_FP4_CAUSAL_LPT");
-      lpt_opt_in = lpt_env && lpt_env[0] == '1' && lpt_env[1] == '\0';
+      lpt_opt_in = !(lpt_env && lpt_env[0] == '0' && lpt_env[1] == '\0');
     }
     if (lpt_opt_in)
       launch_with(std::integral_constant<int, 0>{}, dummy_r16,

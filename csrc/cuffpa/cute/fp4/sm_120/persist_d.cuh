@@ -114,14 +114,14 @@ using CtaBarrier = cutlass::arch::ClusterBarrier;
 // re-initialized - re-init on a live mbarrier is UB, PTX ISA 9.7.13.15.9),
 // so the non-persistent launch is just the degenerate case where each
 // barrier flips only its first phases. The grid choice lives in
-// launch/cute_fp4.cuh (causal ? total_work : min(total_work, SMs)).
+// launch/cute_fp4_persist_d.cuh (causal ? total_work : min(total_work, SMs)).
 //
 // Workspaces are 128-padded along seqlen; TMA descriptors are built on the
 // padded flat row spaces (Q/K/V^T) and on the SF atom-layout tensors
 // (SFQ/SFK/SFVt) and the (B,H,Mb,Nkv_pad) delta_s tensor (DS). lse (natural
 // log, with the smooth-K correction) is written when softmax_lse != nullptr;
 // km/qm may be null to skip the correction.
-// Decode linear work_id -> (b, Nh_id, Q_tile_id) for opt-in causal LPT.
+// Decode linear work_id -> (b, Nh_id, Q_tile_id) for causal LPT (default on).
 // Dense keeps bh-outer / Q_tile-inner so persistent CTAs stream Q tiles of one
 // (b, h). Causal LPT traverses (h_in_sec, mblock reversed, sec_id, batch).
 __device__ __forceinline__ void decode_fp4_work_id(int work_id, int causal,
@@ -205,6 +205,11 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
   constexpr int kBc = Traits::kBc;
   constexpr int kHeadDim = Traits::kHeadDim;
   constexpr int kStages = Traits::kStages;
+  // kStages>=3 shares one full barrier (k_full) per stage for K+SFK+DS+V+SFVt
+  // with a single expect_tx(K+V) and one consumer wait+fence (PC-20 pattern).
+  // kStages==2 (D=256 NVFP4, MXFP8 D=64/192) keeps separate v_full so V TMA
+  // delay cannot gate QK on its shallow 1-tile prefetch pipeline.
+  constexpr bool kShareKVFull = (kStages >= 3);
   constexpr int kProducerThreads = 128;
   constexpr int kConsumerThreads = 256;
   constexpr int kOffQ = Traits::kOffQ;
@@ -233,9 +238,10 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
   // Barrier inventory (all initialized once, never re-init - see the
   // grid-scheduling contract above):
   //   q_full       TMA tx barrier, Q+SFQ of the current work (tx = kTxBytesQ)
-  //   k_full[s]    TMA tx barrier, K+SFK+DS of kv-tile stage s (kTxBytesK)
+  //   k_full[s]    TMA tx barrier, K+SFK+DS (+ V^T+SFVt when kShareKVFull)
+  //                of kv-tile stage s (kTxBytesK or kTxBytesKV)
   //   k_empty[s]   consumer->producer "stage s consumed", 256 arrivals
-  //   v_full[s]    TMA tx barrier, V^T+SFVt of kv-tile stage s (kTxBytesV)
+  //   v_full[s]    TMA tx barrier for V^T+SFVt only when !kShareKVFull
   //   v_empty[s]   consumer->producer, 256 arrivals (the gemm_rs_fp4 tail)
   //   q_consumed   consumer->producer: Q/SFQ s2r and the lse dot are done,
   //                so the V slot aliasing the Q region may be written; only
@@ -269,7 +275,8 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
     for (int s = 0; s < kStages; ++s) {
       TmaBarrier::init(&k_full[s], 1);
       CtaBarrier::init(&k_empty[s], kConsumerThreads);
-      TmaBarrier::init(&v_full[s], 1);
+      if constexpr (!kShareKVFull)
+        TmaBarrier::init(&v_full[s], 1);
       CtaBarrier::init(&v_empty[s], kConsumerThreads);
     }
     CtaBarrier::init(&epilogue_done, kConsumerThreads);
@@ -354,9 +361,9 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
       int bias_g = 0;  // global bias-tile count; bias_full/empty never re-init
       for (int work_id = blockIdx.x; work_id < total_work;
            work_id += gridDim.x, ++w) {
-        // Default: bh-outer / Q-tile-inner, so consecutive work ids share one
-        // (b,h). Opt-in causal LPT instead uses decode_fp4_work_id's sectioned
-        // order; a CTA's works are strided by gridDim.x (see header contract).
+        // Plain schedule: bh-outer / Q-tile-inner, so consecutive work ids
+        // share one (b,h). Causal LPT (default on) instead uses
+        // decode_fp4_work_id's sectioned order; works stride by gridDim.x.
         const int kv_offset = Nkv - Nq;
         int b, Nh_id, Q_tile_id;
         if constexpr (kCausalLpt) {
@@ -485,10 +492,13 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
             issue_bias_tma(0);
         }
 
-        // K and V of tile n share the smem stage (g0 + n) % kStages: both
-        // barriers are driven by the SAME tile sequence (consumer waits
-        // k_full/v_full of one stage per kv_tile), so the counters must
-        // not interleave.
+        // K and V of tile n share the smem stage (g0 + n) % kStages and the
+        // same tile sequence (never interleave counters). With kShareKVFull
+        // they also share the k_full TMA transaction barrier: the K side
+        // arms one expect_tx(K+V) per stage/phase after k_empty, issues K
+        // first, and the V side (after its own v_empty wait) attaches its
+        // copies to k_full without a second arrive/expect_tx. k_empty and
+        // v_empty stay separate so K prefetch is never gated on PV drain.
         const int g0 = g;
         // N64 score-slot refill consumes the next K tile before the current
         // V tile, so issue K before V in the producer prologue as well.
@@ -498,7 +508,9 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
             const int stage = seq % kStages;
             const int phase = (seq / kStages) & 1;
             CtaBarrier::wait(&k_empty[stage], phase);
-            TmaBarrier::arrive_and_expect_tx(&k_full[stage], Traits::kTxBytesK);
+            TmaBarrier::arrive_and_expect_tx(
+                &k_full[stage],
+                kShareKVFull ? Traits::kTxBytesKV : Traits::kTxBytesK);
             copy(tma_k.with(k_full[stage]), tKgK(_, s), tKsK(_, stage));
             copy(tma_sfk.with(k_full[stage]), tKgSFK(_, s), tKsSFK(_, stage));
             copy(tma_ds.with(k_full[stage]), tDSgDS(_, s), tDSsDS(_, stage));
@@ -510,16 +522,17 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
             const int stage = seq % kStages;
             const int phase = (seq / kStages) & 1;
             CtaBarrier::wait(&v_empty[stage], phase);
-            TmaBarrier::arrive_and_expect_tx(&v_full[stage], Traits::kTxBytesV);
+            uint64_t& v_bar = kShareKVFull ? k_full[stage] : v_full[stage];
+            if constexpr (!kShareKVFull)
+              TmaBarrier::arrive_and_expect_tx(&v_bar, Traits::kTxBytesV);
             const int vslot = kQSmemReuse ? (s + 1) % kStages : stage;
             if (kQSmemReuse && vslot == 0) {
-              copy(tma_v.with(v_full[stage]), tVgV(_, s), tVsV0(_, _0{}));
-              copy(tma_sfvt.with(v_full[stage]), tVgSFVt(_, s),
-                   tVsSFVt0(_, _0{}));
+              copy(tma_v.with(v_bar), tVgV(_, s), tVsV0(_, _0{}));
+              copy(tma_sfvt.with(v_bar), tVgSFVt(_, s), tVsSFVt0(_, _0{}));
             } else {
-              copy(tma_v.with(v_full[stage]), tVgV(_, s),
+              copy(tma_v.with(v_bar), tVgV(_, s),
                    tVsV(_, kQSmemReuse ? vslot - 1 : stage));
-              copy(tma_sfvt.with(v_full[stage]), tVgSFVt(_, s),
+              copy(tma_sfvt.with(v_bar), tVgSFVt(_, s),
                    tVsSFVt(_, kQSmemReuse ? vslot - 1 : stage));
             }
           }
@@ -536,8 +549,9 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
               const int stage = seq % kStages;
               const int phase = (seq / kStages) & 1;
               CtaBarrier::wait(&k_empty[stage], phase);
-              TmaBarrier::arrive_and_expect_tx(&k_full[stage],
-                                               Traits::kTxBytesK);
+              TmaBarrier::arrive_and_expect_tx(
+                  &k_full[stage],
+                  kShareKVFull ? Traits::kTxBytesKV : Traits::kTxBytesK);
               copy(tma_k.with(k_full[stage]), tKgK(_, k_tile), tKsK(_, stage));
               copy(tma_sfk.with(k_full[stage]), tKgSFK(_, k_tile),
                    tKsSFK(_, stage));
@@ -553,17 +567,17 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
               const int phase = (seq / kStages) & 1;
               const int vslot = kQSmemReuse ? (v_tile + 1) % kStages : stage;
               CtaBarrier::wait(&v_empty[stage], phase);
-              TmaBarrier::arrive_and_expect_tx(&v_full[stage],
-                                               Traits::kTxBytesV);
+              uint64_t& v_bar = kShareKVFull ? k_full[stage] : v_full[stage];
+              if constexpr (!kShareKVFull)
+                TmaBarrier::arrive_and_expect_tx(&v_bar, Traits::kTxBytesV);
               if (kQSmemReuse && vslot == 0) {
-                copy(tma_v.with(v_full[stage]), tVgV(_, v_tile),
-                     tVsV0(_, _0{}));
-                copy(tma_sfvt.with(v_full[stage]), tVgSFVt(_, v_tile),
+                copy(tma_v.with(v_bar), tVgV(_, v_tile), tVsV0(_, _0{}));
+                copy(tma_sfvt.with(v_bar), tVgSFVt(_, v_tile),
                      tVsSFVt0(_, _0{}));
               } else {
-                copy(tma_v.with(v_full[stage]), tVgV(_, v_tile),
+                copy(tma_v.with(v_bar), tVgV(_, v_tile),
                      tVsV(_, kQSmemReuse ? vslot - 1 : stage));
-                copy(tma_sfvt.with(v_full[stage]), tVgSFVt(_, v_tile),
+                copy(tma_sfvt.with(v_bar), tVgSFVt(_, v_tile),
                      tVsSFVt(_, kQSmemReuse ? vslot - 1 : stage));
               }
             }
@@ -925,9 +939,11 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
         const int v_phase = (g / kStages) & 1;
         const int v_slot = kQSmemReuse ? (kv_tile + 1) % kStages : v_stg;
         const int v_mem = kQSmemReuse ? (v_slot == 0 ? 0 : v_slot - 1) : v_stg;
-        if constexpr (Slot == 0) {
-          TmaBarrier::wait(&v_full[v_stg], v_phase);
-          cutlass::arch::fence_view_async_shared();
+        if constexpr (!kShareKVFull) {
+          if constexpr (Slot == 0) {
+            TmaBarrier::wait(&v_full[v_stg], v_phase);
+            cutlass::arch::fence_view_async_shared();
+          }
         }
         if (kQSmemReuse && v_slot == 0)
           gemm_rs_fp4_n64<Slot>(tOrO_store, tOrP, tOrSFP, tOrVt, tOrSFVt,
@@ -1111,8 +1127,13 @@ __global__ void __launch_bounds__(384, 1) persist_d_ws_fwd_cute_fp4_sm120(
 
         // V is loaded after the softmax so the QK math and the V TMA overlap;
         // k_stg == v_stg by construction (same tile sequence drives both).
-        TmaBarrier::wait(&v_full[v_stg], v_phase);
-        cutlass::arch::fence_view_async_shared();
+        // With kShareKVFull, V[kv_tile] was settled together with K[kv_tile]
+        // by the single k_full wait+fence at the top of this iteration. Only
+        // the split-barrier fallback needs its own v_full wait+fence here.
+        if constexpr (!kShareKVFull) {
+          TmaBarrier::wait(&v_full[v_stg], v_phase);
+          cutlass::arch::fence_view_async_shared();
+        }
 
         auto gemm_rs_pv = [&](auto& tgt) {
           if (kQSmemReuse && v_slot == 0) {

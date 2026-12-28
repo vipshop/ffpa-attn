@@ -58,13 +58,19 @@ CUTE_DEVICE void smooth_k_qk_dot(const SmemQTensor& sQ,
 // reduces the chunks and divides by Nkv, emitting both the in-dtype mean and
 // its fp32 copy (lse correction). Replaces at::mean + km.to(fp32) (~85us ->
 // ~50us at B1 H32 N8192 D128): one coalesced DRAM pass with fp32 accumulate.
+// Multiple of supported sample_stride values (512 % 16 == 0) so subsampled
+// row positions stay globally uniform across chunk boundaries.
 constexpr int kMeanRowsPerChunk = 512;
 
+// sample_stride subsamples K rows uniformly (every sample_stride-th row);
+// each row segment is still read as full 16B vectors per thread so sectors
+// stay fully utilized. n_samples below matches the exact sampled-row count.
 template <typename Element, int kD>
 __global__ void kv_col_sum_kernel(const Element* __restrict__ k,
                                   float* __restrict__ partials, int Nkv,
                                   int rows_per_chunk, int D_og,
-                                  ffpa_fp8::Fp8InputLayout L) {
+                                  ffpa_fp8::Fp8InputLayout L,
+                                  int sample_stride = 1) {
   constexpr int kVec = 16 / sizeof(Element);  // 8 half/bf16 per 16B
   constexpr int kColsPerRow = kD / kVec;      // uint4s per row
   constexpr int kThreads = 256;
@@ -84,8 +90,8 @@ __global__ void kv_col_sum_kernel(const Element* __restrict__ k,
     acc[i] = 0.0f;
   // Pad cols (col0 >= D_og): keep acc=0, don't read (would hit next row).
   if (col0 < D_og) {
-    for (int r = row0 + threadIdx.x / kColsPerRow; r < row_end;
-         r += kRowsPerIter) {
+    for (int r = row0 + (threadIdx.x / kColsPerRow) * sample_stride;
+         r < row_end; r += kRowsPerIter * sample_stride) {
       const uint4 packed = *reinterpret_cast<const uint4*>(
           k_bh + static_cast<long>(r) * L.s_row + col0);
       const Element* vals = reinterpret_cast<const Element*>(&packed);
@@ -123,9 +129,9 @@ template <typename Element>
 __global__ void kv_mean_finalize_kernel(const float* __restrict__ partials,
                                         Element* __restrict__ km,
                                         float* __restrict__ km_f32, int chunks,
-                                        int Nkv, int D) {
+                                        int n_div, int D) {
   const int bh = blockIdx.x;
-  const float inv_n = 1.0f / static_cast<float>(Nkv);
+  const float inv_n = 1.0f / static_cast<float>(n_div);
   for (int d = threadIdx.x; d < D; d += blockDim.x) {
     float s = 0.0f;
     for (int c = 0; c < chunks; ++c)
@@ -141,14 +147,16 @@ __global__ void kv_mean_finalize_kernel(const float* __restrict__ partials,
 // Per-(b,h) seqlen mean of K [Nb, Nh_kv, Nkv, D]; any D % 8 == 0. Writes km
 // (in-dtype, may be nullptr to skip - the fp4 smooth_v path only needs the
 // fp32 mean) and km_f32; partials is fp32 scratch (Nb*Nh_kv, chunks, D) with
-// chunks = ceil(Nkv / 512), allocated by the caller. The mean is exact over
-// the true Nkv rows (chunk-tail guard); used both for K smoothing (fp8) and
-// V smoothing (fp4) - it is a generic column-mean primitive.
+// chunks = ceil(Nkv / 512), allocated by the caller. For sample_stride <= 1
+// the mean is exact over the true Nkv rows (chunk-tail guard); for
+// sample_stride > 1 it is the uniform subsample mean over n_samples rows.
+// Used both for K smoothing (fp8) and V smoothing (fp4).
 template <typename Element, int kHeadDim>
 void launch_kv_mean_sm120(const Element* k_ptr, Element* km, float* km_f32,
                           float* partials, int Nb, int Nh_kv, int Nkv, int D_og,
                           cudaStream_t stream,
-                          const Fp8InputLayout* L = nullptr) {
+                          const Fp8InputLayout* L = nullptr,
+                          int sample_stride = 1) {
   Fp8InputLayout bhnd;
   if (!L) {
     bhnd = {false, 0, 0, static_cast<long>(Nkv) * D_og, D_og};
@@ -156,11 +164,24 @@ void launch_kv_mean_sm120(const Element* k_ptr, Element* km, float* km_f32,
   }
   const int bh = Nb * Nh_kv;
   const int chunks = (Nkv + kMeanRowsPerChunk - 1) / kMeanRowsPerChunk;
+  sample_stride = sample_stride < 1 ? 1 : sample_stride;
+  int n_samples = Nkv;
+  if (sample_stride > 1) {
+    long long ns = 0;
+    for (int c = 0; c < chunks; ++c) {
+      const int r0 = c * kMeanRowsPerChunk;
+      const int re =
+          (r0 + kMeanRowsPerChunk < Nkv) ? (r0 + kMeanRowsPerChunk) : Nkv;
+      if (re > r0)
+        ns += (re - r0 + sample_stride - 1) / sample_stride;
+    }
+    n_samples = static_cast<int>(ns > 0 ? ns : 1);
+  }
   dim3 grid(chunks, bh);
   kv_col_sum_kernel<Element, kHeadDim><<<grid, 256, 0, stream>>>(
-      k_ptr, partials, Nkv, kMeanRowsPerChunk, D_og, *L);
-  kv_mean_finalize_kernel<Element>
-      <<<bh, 128, 0, stream>>>(partials, km, km_f32, chunks, Nkv, kHeadDim);
+      k_ptr, partials, Nkv, kMeanRowsPerChunk, D_og, *L, sample_stride);
+  kv_mean_finalize_kernel<Element><<<bh, 128, 0, stream>>>(
+      partials, km, km_f32, chunks, n_samples, kHeadDim);
 }
 
 }  // namespace ffpa_fp8

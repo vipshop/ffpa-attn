@@ -204,6 +204,8 @@ struct FFPAAttnCuTePersistDFP4Traits {
           cute::bits_to_bytes(cosize(take<0, 2>(SmemLayoutSFVt{})) * 8)) +
       static_cast<uint32_t>(cute::bits_to_bytes(
           size(take<0, 2>(SmemLayoutVt{})) * (kPvMxfp8 ? 8 : 4)));
+  static constexpr uint32_t kTxBytesKV = kTxBytesK + kTxBytesV;
+  static_assert(kTxBytesKV < (1u << 19), "mbarrier tx-count width");
 
   // SMEM plan: [Q | SFQ | K*s | SFK*s | DS*s | V^T*s | SFVt*s], every region
   // start padded to 1024B so all TMA destinations stay swizzle-span aligned
