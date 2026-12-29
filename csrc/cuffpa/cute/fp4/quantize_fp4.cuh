@@ -1071,9 +1071,16 @@ __global__ void fp4_quant_fused_qkv_kernel(
   __shared__ float s_qkm[kHeadDim / 32];
 
   const int b = blockIdx.y;
-  const int t = blockIdx.x;
   const int q_total = q_heads * q_tiles;
   const int k_total = kv_heads * k_tiles;
+  // Physical segment order [Q | V | K] (K last, traversed in ascending
+  // h/tile CTA issue order): leaves the K tail warm in L2 for delta_s.
+  // Pure CTA index permutation over independent segments. K and V segments
+  // have equal size (Nh_kv * k_tiles each), so one k_total separates them.
+  const int t = blockIdx.x < q_total
+                    ? blockIdx.x
+                    : (blockIdx.x < q_total + k_total ? blockIdx.x + k_total
+                                                      : blockIdx.x - k_total);
   const int local_tok = threadIdx.x / kThreadsPerToken;
   const int slice = threadIdx.x % kThreadsPerToken;
 

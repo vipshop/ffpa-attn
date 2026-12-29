@@ -20,7 +20,8 @@ CUTE_DEVICE float ptx_exp2(float x) {
   float y;
   // .ftz keeps this a single MUFU.EX2: the non-ftz form makes ptxas wrap
   // every call in range glue (FSETP -126/-INF, FSEL, FMUL 0.5 chain).
-  asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  // Non-volatile: ex2 is pure, letting ptxas interleave it with pack/MMA.
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
 }
 
@@ -265,6 +266,8 @@ struct SoftmaxFused {
         make_tensor(acc.data(), convert_to_reduction_layout(acc.layout()));
     static_assert(decltype(size<1, 1>(rv))::value == 4,
                   "score-slot pipeline expects four N32 repeats");
+    static_assert(decltype(size<1, 0>(rv))::value == 8,
+                  "score-slot pipeline expects 8 floats per group");
     if constexpr (FirstTile) {
       fill(row_max, -INFINITY);
       clear(row_sum);
@@ -277,14 +280,26 @@ struct SoftmaxFused {
     for (int mi = 0; mi < size<0>(rv); ++mi) {
       CUTE_UNROLL
       for (int ni = 0; ni < size<1, 1>(rv); ++ni) {
-        float local_max = -INFINITY;
-        CUTE_UNROLL
-        for (int ei = 0; ei < size<1, 0>(rv); ++ei)
-          local_max = fmaxf(local_max, rv(mi, make_coord(ei, ni)));
+        // Pairwise max tree (depth 3 vs a linear 7-FMNMX chain); fmaxf is
+        // IEEE maxNum (ignores NaN, -INFINITY unit), so tree and linear
+        // orders give identical AbsMaxP and row_max.
+        const float m01 =
+            fmaxf(rv(mi, make_coord(0, ni)), rv(mi, make_coord(1, ni)));
+        const float m23 =
+            fmaxf(rv(mi, make_coord(2, ni)), rv(mi, make_coord(3, ni)));
+        const float m45 =
+            fmaxf(rv(mi, make_coord(4, ni)), rv(mi, make_coord(5, ni)));
+        const float m67 =
+            fmaxf(rv(mi, make_coord(6, ni)), rv(mi, make_coord(7, ni)));
+        const float local_max = fmaxf(fmaxf(m01, m23), fmaxf(m45, m67));
         const float max_recv = __shfl_xor_sync(0xFFFFFFFFu, local_max, 1);
         AbsMaxP(mi, ni) = fmaxf(local_max, max_recv);
-        row_max(mi) = fmaxf(row_max(mi), AbsMaxP(mi, ni));
       }
+      // Balanced merge of the four groups so loop-carried row_max only enters
+      // one fmaxf at the root (previously a 4-FMNMX serial chain on row_max).
+      const float group_max = fmaxf(fmaxf(AbsMaxP(mi, 0), AbsMaxP(mi, 1)),
+                                    fmaxf(AbsMaxP(mi, 2), AbsMaxP(mi, 3)));
+      row_max(mi) = fmaxf(row_max(mi), group_max);
       const float max_recv = __shfl_xor_sync(0xFFFFFFFFu, row_max(mi), 2);
       row_max(mi) = fmaxf(row_max(mi), max_recv);
       if constexpr (!FirstTile) {
