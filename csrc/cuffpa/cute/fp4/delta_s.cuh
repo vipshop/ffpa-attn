@@ -12,11 +12,16 @@
 // NVFP4 atoms buy nothing) and match the stock WMMA accumulation order
 // on valid columns; causal tail-pad columns are masked by -inf in the
 // attention kernel and pad columns are zeroed or skipped per epilogue.
+// TOut defaults to float (split-D path); persist-D passes TOut = input dtype
+// (2 bytes) and its otherwise-idle producer warp 1 expands ds to FP32 in sDS,
+// keeping the consumer inner loop and FP32 sDS smem layout unchanged.
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#include <type_traits>
 
 // tensor.hpp MUST precede any cute/atom/* header (see sm_120/split_d.cuh).
 #include <cute/tensor.hpp>
@@ -34,22 +39,27 @@
 
 namespace ffpa_fp4 {
 
+// 2-byte delta_s smem staging row pitch in elements (272B = 17x16B).
+constexpr int kDsOutLd = 136;
+
 // CuTe + TMA delta_s kernel (shape-dispatched in launch_fp4_delta_s_sm120).
 // 128x128 tile, 32-wide K chunks, 2-stage pipeline and __launch_bounds__(256,
-// 2) so two CTAs co-reside per SM (32KB dynamic smem each instead of 96KB at 1
+// 2) so two CTAs co-reside per SM (34KB dynamic smem each instead of 96KB at 1
 // CTA/SM). K accumulation order is still HMMA k = 0, 16, ..., kHeadDim-16
 // ascending, so every ds element is bitwise identical to the 64-wide chunk
-// version. Epilogue stores directly from fragments as float2 __stcs (full 32B
-// sector per quad of lanes, no sAcc smem round-trip or barriers). A/B loops
+// version. Float epilogue stores directly from fragments as float2 __stcs
+// (full 32B sector per quad of lanes); 2-byte TOut stages into retired A/B
+// smem and writes full-sector uint4 per thread. A/B loops
 // iterate the full kHeadDim/kChunk chunk count symmetrically: K chunks beyond
 // d_og are all-OOB TMA boxes and zero-fill inside the TMA unit (no DRAM
 // traffic). A uses a 3D (Mb, D, Nb*Nh) descriptor so tail rows of a partial
 // m-tile zero-fill per (b,h) exactly like the old guards.
-template <typename T, int kHeadDim, typename TmaA, typename TmaB>
+template <typename T, int kHeadDim, typename TmaA, typename TmaB,
+          typename TOut = float>
 __global__ void __launch_bounds__(256, 2)
     delta_s_cute_kernel(CUTLASS_GRID_CONSTANT TmaA const tma_a,
                         CUTLASS_GRID_CONSTANT TmaB const tma_b,
-                        const T* __restrict__ qkm, float* __restrict__ ds,
+                        const T* __restrict__ qkm, TOut* __restrict__ ds,
                         int Nh, int Nh_kv, int Mb, int Nkv, int Nkv_pad,
                         int d_og, int Nb, int causal, int q_start_row) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -64,7 +74,11 @@ __global__ void __launch_bounds__(256, 2)
   constexpr int kNumThreads = 256;
   constexpr int kStageElems = 2 * 128 * kChunk;  // A + B per stage
   constexpr int kSmemAB = kStages * kStageElems * (int)sizeof(T);
-  constexpr int kSmemBytes = kSmemAB;
+  constexpr int kOutLd = kDsOutLd;
+  constexpr int kSmemOut = 128 * kOutLd * (int)sizeof(TOut);
+  constexpr int kSmemBytes =
+      (std::is_same<TOut, float>::value || kSmemAB >= kSmemOut) ? kSmemAB
+                                                                : kSmemOut;
   static_assert(kSmemBytes <= 101376, "delta_s cute exceeds sm_120 optin");
 
   const int m_tiles = (Mb + 127) / 128;
@@ -211,11 +225,11 @@ __global__ void __launch_bounds__(256, 2)
     }
   }
 
-  // Direct fragment store (float2 per thread; lanes 0..3 of each quad cover
-  // 32 contiguous bytes = one full L2 sector). Values and per-element write
-  // predicates match the sAcc float4 epilogue byte-for-byte, without staging
-  // through smem or __syncthreads. Causal tail columns beyond n_lim are left
-  // unwritten just like before (the attention kernel masks them with -inf).
+  // Epilogue: float stores float2 per thread directly from fragments (lanes
+  // 0..3 of each quad cover 32 contiguous bytes = one full L2 sector), with
+  // causal tail columns beyond nlim left unwritten as in stock. 2-byte TOut
+  // instead writes every (row, col) slot (causal tail columns as 0.0f, also
+  // masked -inf by the attention kernel) and emits full-sector uint4 stores.
   Tensor cC = make_identity_tensor(make_shape(Int<128>{}, Int<128>{}));
   auto tCcC = thr_mma.partition_C(cC);
   const int r0 = tile_m * 128 + get<0>(tCcC(0));
@@ -227,26 +241,71 @@ __global__ void __launch_bounds__(256, 2)
   const int nlim[2] = {causal ? min(Nkv, q_start_row + (r0 + 1) * 128) : Nkv,
                        causal ? min(Nkv, q_start_row + (r1 + 1) * 128) : Nkv};
   const int n_off = n_tile * 128;
-  float* ds_base = ds + ((long)bh * Mb) * Nkv_pad + n_off;
+  TOut* ds_base = ds + ((long)bh * Mb) * Nkv_pad + n_off;
   constexpr int kValsPerThread = size(tCrC);
   static_assert(kValsPerThread == 64, "ep_f2 expects 64 values per thread");
+  if constexpr (std::is_same<TOut, float>::value) {
 #pragma unroll
-  for (int blk = 0; blk < kValsPerThread / 4; ++blk) {
+    for (int blk = 0; blk < kValsPerThread / 4; ++blk) {
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      const int e = 4 * blk + 2 * r;
-      if (mg[r] >= Mb)
-        continue;
-      const int col = get<1>(tCcC(e));
-      if (nlim[r] - n_off - (col & ~63) <= 0)
-        continue;
-      const int n_full = nlim[r] - n_off;
-      const float q = qk[r];
-      float2 vv;
-      vv.x = (col < n_full) ? (tCrC(e) - q) : 0.0f;
-      vv.y = (col + 1 < n_full) ? (tCrC(e + 1) - q) : 0.0f;
-      __stcs(reinterpret_cast<float2*>(ds_base + (long)mg[r] * Nkv_pad + col),
-             vv);
+      for (int r = 0; r < 2; ++r) {
+        const int e = 4 * blk + 2 * r;
+        if (mg[r] >= Mb)
+          continue;
+        const int col = get<1>(tCcC(e));
+        if (nlim[r] - n_off - (col & ~63) <= 0)
+          continue;
+        const int n_full = nlim[r] - n_off;
+        const float q = qk[r];
+        float2 vv;
+        vv.x = (col < n_full) ? (tCrC(e) - q) : 0.0f;
+        vv.y = (col + 1 < n_full) ? (tCrC(e + 1) - q) : 0.0f;
+        __stcs(reinterpret_cast<float2*>(ds_base + (long)mg[r] * Nkv_pad + col),
+               vv);
+      }
+    }
+  } else {
+    // 2-byte TOut: stage into the retired A/B smem so gmem writes go out as
+    // full-sector 16B-per-thread uint4 chunks instead of 4B-per-thread stores
+    // that fill only half a 32B sector per quad. Every (row, col) pair of the
+    // 128x128 tile is written exactly once across the 256 threads.
+    TOut* sOut = reinterpret_cast<TOut*>(ab_base);
+    __syncthreads();
+#pragma unroll
+    for (int blk = 0; blk < kValsPerThread / 4; ++blk) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int e = 4 * blk + 2 * r;
+        if (mg[r] >= Mb)
+          continue;
+        const int col = get<1>(tCcC(e));
+        const int n_full = nlim[r] - n_off;
+        const float q = qk[r];
+        union {
+          TOut o[2];
+          uint32_t u;
+        } pk;
+        pk.o[0] = static_cast<TOut>((col < n_full) ? (tCrC(e) - q) : 0.0f);
+        pk.o[1] =
+            static_cast<TOut>((col + 1 < n_full) ? (tCrC(e + 1) - q) : 0.0f);
+        *reinterpret_cast<uint32_t*>(sOut + (mg[r] - tile_m * 128) * kOutLd +
+                                     col) = pk.u;
+      }
+    }
+    __syncthreads();
+    constexpr int kU4PerRow = 128 * (int)sizeof(TOut) / 16;
+#pragma unroll 1
+    for (int idx = tid; idx < 128 * kU4PerRow; idx += kNumThreads) {
+      const int r_loc = idx / kU4PerRow;
+      if (tile_m * 128 + r_loc >= Mb)
+        break;
+      const int cu = idx % kU4PerRow;
+      const uint4 val =
+          reinterpret_cast<const uint4*>(sOut + r_loc * kOutLd)[cu];
+      __stcs(reinterpret_cast<uint4*>(ds_base +
+                                      (long)(tile_m * 128 + r_loc) * Nkv_pad +
+                                      cu * (16 / (int)sizeof(TOut))),
+             val);
     }
   }
 #endif
@@ -254,9 +313,9 @@ __global__ void __launch_bounds__(256, 2)
 
 // TMA launcher for the CuTe variant. s_batch is only stored for NHD inputs,
 // so derive the BHND batch stride (Nh_kv planes of Nkv*d_og) here.
-template <typename T, int kHeadDim>
+template <typename T, int kHeadDim, typename TOut = float>
 inline void launch_fp4_delta_s_cute_sm120(const T* qm, const T* k, const T* qkm,
-                                          float* ds, int Nb, int Nh, int Nh_kv,
+                                          TOut* ds, int Nb, int Nh, int Nh_kv,
                                           int Mb, int Nkv, int Nkv_pad,
                                           int d_og, cudaStream_t stream,
                                           const ffpa_fp8::Fp8InputLayout& L,
@@ -286,9 +345,12 @@ inline void launch_fp4_delta_s_cute_sm120(const T* qm, const T* k, const T* qkm,
                              Shape<Int<128>, Int<kChunk>>{}, _1{});
 
   constexpr int kSmemAB = kStages * 2 * 128 * kChunk * (int)sizeof(T);
-  constexpr int smem = kSmemAB;
+  constexpr int kSmemOut = 128 * kDsOutLd * (int)sizeof(TOut);
+  constexpr int smem = (std::is_same<TOut, float>::value || kSmemAB >= kSmemOut)
+                           ? kSmemAB
+                           : kSmemOut;
   auto kernel =
-      delta_s_cute_kernel<T, kHeadDim, decltype(tma_a), decltype(tma_b)>;
+      delta_s_cute_kernel<T, kHeadDim, decltype(tma_a), decltype(tma_b), TOut>;
   ffpa::ffpa_set_dynamic_smem_once(kernel, smem, device);
   const int tc = Nkv_pad / 128;
   const int m_tiles = (Mb + 127) / 128;
@@ -309,10 +371,10 @@ constexpr int kSmallMLdAcc = 136;  // multiple of 4 floats (16B) rows
 // each kc chunk, kc ascending, acc init 0) match the stock WMMA per-element
 // accumulation order on [0, Nkv); pad columns [Nkv, Nkv_pad) are explicitly
 // zero-filled (strictly defined, never stale scratch).
-template <typename T, int kHeadDim, int kMTile>
+template <typename T, int kHeadDim, int kMTile, typename TOut = float>
 __global__ void __launch_bounds__(128, 4)
     delta_s_small_m_kernel(const T* __restrict__ qm, const T* __restrict__ k,
-                           const T* __restrict__ qkm, float* __restrict__ ds,
+                           const T* __restrict__ qkm, TOut* __restrict__ ds,
                            int Nh, int Nh_kv, int Mb, int Nkv, int Nkv_pad,
                            int d_og, ffpa_fp8::Fp8InputLayout Lkv) {
   namespace w = nvcuda::wmma;
@@ -422,23 +484,40 @@ __global__ void __launch_bounds__(128, 4)
       continue;
     const float qk = static_cast<float>(qkm[(long)bh * Mb + m_global]);
     const float* s = acc_buf + row_local * kLdAcc + col4;
-    float* out = ds + ((long)bh * Mb + m_global) * Nkv_pad + n0 + col4;
+    TOut* out = ds + ((long)bh * Mb + m_global) * Nkv_pad + n0 + col4;
     const float v[4] = {s[0] - qk, s[1] - qk, s[2] - qk, s[3] - qk};
     const int n_valid = Nkv - n0 - col4;
-    if (n_valid >= 4) {
-      float4 packed = {v[0], v[1], v[2], v[3]};
-      reinterpret_cast<float4*>(out)[0] = packed;
-    } else {
+    if constexpr (std::is_same<TOut, float>::value) {
+      if (n_valid >= 4) {
+        float4 packed = {v[0], v[1], v[2], v[3]};
+        reinterpret_cast<float4*>(out)[0] = packed;
+      } else {
 #pragma unroll
-      for (int k = 0; k < 4; ++k)
-        out[k] = k < n_valid ? v[k] : 0.0f;
+        for (int k = 0; k < 4; ++k)
+          out[k] = k < n_valid ? v[k] : 0.0f;
+      }
+    } else {
+      if (n_valid >= 4) {
+        union {
+          TOut o[4];
+          uint2 u;
+        } pk;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          pk.o[k] = static_cast<TOut>(v[k]);
+        *reinterpret_cast<uint2*>(out) = pk.u;
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          out[k] = static_cast<TOut>(k < n_valid ? v[k] : 0.0f);
+      }
     }
   }
 }
 
-template <typename T, int kHeadDim, int kMTile>
+template <typename T, int kHeadDim, int kMTile, typename TOut = float>
 inline void launch_delta_s_small_m(const T* qm, const T* k, const T* qkm,
-                                   float* ds, int Nb, int Nh, int Nh_kv, int Mb,
+                                   TOut* ds, int Nb, int Nh, int Nh_kv, int Mb,
                                    int Nkv, int Nkv_pad, int d_og,
                                    cudaStream_t stream,
                                    const ffpa_fp8::Fp8InputLayout& L,
@@ -449,15 +528,15 @@ inline void launch_delta_s_small_m(const T* qm, const T* k, const T* qkm,
   const int tc = Nkv_pad / 128;
   const int m_tiles = (Mb + kMTile - 1) / kMTile;
   dim3 grid(tc, Nb * Nh * m_tiles);
-  auto kernel = delta_s_small_m_kernel<T, kHeadDim, kMTile>;
+  auto kernel = delta_s_small_m_kernel<T, kHeadDim, kMTile, TOut>;
   ffpa::ffpa_set_dynamic_smem_once(kernel, smem, device);
   kernel<<<grid, 128, smem, stream>>>(qm, k, qkm, ds, Nh, Nh_kv, Mb, Nkv,
                                       Nkv_pad, d_og, L);
 }
 
-template <typename T, int kHeadDim>
-inline void launch_fp4_delta_s_sm120(
-    const T* qm, const T* k, const T* qkm, float* ds, int Nb, int Nh, int Nh_kv,
+template <typename T, int kHeadDim, typename TOut>
+inline void launch_fp4_delta_s_impl_sm120(
+    const T* qm, const T* k, const T* qkm, TOut* ds, int Nb, int Nh, int Nh_kv,
     int Mb, int Nkv, int Nkv_pad, int d_og, cudaStream_t stream,
     const ffpa_fp8::Fp8InputLayout* Lkv = nullptr, int causal = 0,
     int q_start_row = 0, int device = -1) {
@@ -472,20 +551,31 @@ inline void launch_fp4_delta_s_sm120(
   // small-Mb cross shapes take the compact 4-warp small-M WMMA kernel.
   constexpr int kDChunks = kHeadDim / 64;
   if (kDChunks >= 4 || Mb >= 32 || (Mb >= 16 && Nkv_pad >= 4096)) {
-    launch_fp4_delta_s_cute_sm120<T, kHeadDim>(qm, k, qkm, ds, Nb, Nh, Nh_kv,
-                                               Mb, Nkv, Nkv_pad, d_og, stream,
-                                               L, causal, q_start_row, device);
+    launch_fp4_delta_s_cute_sm120<T, kHeadDim, TOut>(
+        qm, k, qkm, ds, Nb, Nh, Nh_kv, Mb, Nkv, Nkv_pad, d_og, stream, L,
+        causal, q_start_row, device);
     return;
   }
   if (Mb <= 16) {
-    launch_delta_s_small_m<T, kHeadDim, 16>(qm, k, qkm, ds, Nb, Nh, Nh_kv, Mb,
-                                            Nkv, Nkv_pad, d_og, stream, L,
-                                            device);
+    launch_delta_s_small_m<T, kHeadDim, 16, TOut>(qm, k, qkm, ds, Nb, Nh, Nh_kv,
+                                                  Mb, Nkv, Nkv_pad, d_og,
+                                                  stream, L, device);
   } else {
-    launch_delta_s_small_m<T, kHeadDim, 32>(qm, k, qkm, ds, Nb, Nh, Nh_kv, Mb,
-                                            Nkv, Nkv_pad, d_og, stream, L,
-                                            device);
+    launch_delta_s_small_m<T, kHeadDim, 32, TOut>(qm, k, qkm, ds, Nb, Nh, Nh_kv,
+                                                  Mb, Nkv, Nkv_pad, d_og,
+                                                  stream, L, device);
   }
+}
+
+template <typename T, int kHeadDim>
+inline void launch_fp4_delta_s_sm120(
+    const T* qm, const T* k, const T* qkm, float* ds, int Nb, int Nh, int Nh_kv,
+    int Mb, int Nkv, int Nkv_pad, int d_og, cudaStream_t stream,
+    const ffpa_fp8::Fp8InputLayout* Lkv = nullptr, int causal = 0,
+    int q_start_row = 0, int device = -1) {
+  launch_fp4_delta_s_impl_sm120<T, kHeadDim, float>(
+      qm, k, qkm, ds, Nb, Nh, Nh_kv, Mb, Nkv, Nkv_pad, d_og, stream, Lkv,
+      causal, q_start_row, device);
 }
 
 }  // namespace ffpa_fp4

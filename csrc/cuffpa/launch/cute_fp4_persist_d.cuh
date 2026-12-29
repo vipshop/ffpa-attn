@@ -212,7 +212,10 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
     const int64_t off_qm_h =
         arena.reserve_elems<kDataType>(bh_q * Mb * kHeadDim);
     const int64_t off_qkm = arena.reserve_elems<kDataType>(bh_q * Mb);
-    const int64_t off_delta_s = arena.reserve_elems<float>(bh_q * Mb * Nkv_pad);
+    // delta_s stored in the input dtype (2 bytes); producer warp expands to
+    // FP32 in shared memory so sDS and consumer addressing stay unchanged.
+    const int64_t off_delta_s =
+        arena.reserve_elems<kDataType>(bh_q * Mb * Nkv_pad);
     const int64_t off_vm_v =
         fp4_smooth_v ? arena.reserve_elems<float>(bh_kv * kHeadDim) : -1;
     const int64_t off_km_rot =
@@ -242,7 +245,8 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
         ffpa::FfpaScratchArena::ptr_at<kDataType>(base, off_qm_h);
     kDataType* qkm_ptr =
         ffpa::FfpaScratchArena::ptr_at<kDataType>(base, off_qkm);
-    delta_s_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_delta_s);
+    delta_s_ptr = reinterpret_cast<float*>(
+        ffpa::FfpaScratchArena::ptr_at<kDataType>(base, off_delta_s));
     vm_v_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_vm_v);
     km_rot_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_km_rot);
     qm_rot_ptr = ffpa::FfpaScratchArena::ptr_at<float>(base, off_qm_rot);
@@ -303,10 +307,10 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
             .pv_mxfp8 = kPvMxfp8,
             .stream = stream,
         });
-    ffpa_fp4::launch_fp4_delta_s_sm120<kDataType, kHeadDim>(
-        qm_h_ptr, k_ptr, qkm_ptr, delta_s_ptr, Nb, Nh, Nh_kv, Mb, Nkv, Nkv_pad,
-        static_cast<int>(K.size(3)), stream, &Lkv, causal ? 1 : 0, q_start_row,
-        dev_id);
+    ffpa_fp4::launch_fp4_delta_s_impl_sm120<kDataType, kHeadDim, kDataType>(
+        qm_h_ptr, k_ptr, qkm_ptr, reinterpret_cast<kDataType*>(delta_s_ptr), Nb,
+        Nh, Nh_kv, Mb, Nkv, Nkv_pad, static_cast<int>(K.size(3)), stream, &Lkv,
+        causal ? 1 : 0, q_start_row, dev_id);
   } else {
     SeparateScratch& s = backing;
     const int group = Nh / Nh_kv;
@@ -382,15 +386,17 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
                 .reshape({Nb, Nh, Mb});
 
     // delta_s per 128-row Q block via the identity qm@(K-km)^T ==
-    // qm@K^T - qm.km^T, fused in one wmma kernel (fp32 out, tail columns
-    // zero-filled). GQA broadcasts the shared K heads.
-    s.delta_s = torch::empty({Nb, Nh, Mb, Nkv_pad}, opts_f32);
-    ffpa_fp4::launch_fp4_delta_s_sm120<kDataType, kHeadDim>(
+    // qm@K^T - qm.km^T (2-byte out in Q.dtype, tail columns zero-filled;
+    // producer warp expands it to FP32 in sDS). GQA broadcasts shared K heads.
+    s.delta_s = torch::empty(
+        {Nb, Nh, Mb, Nkv_pad},
+        torch::TensorOptions().dtype(Q.dtype()).device(Q.device()));
+    ffpa_fp4::launch_fp4_delta_s_impl_sm120<kDataType, kHeadDim, kDataType>(
         reinterpret_cast<const kDataType*>(s.qm_h.data_ptr()), k_ptr,
         reinterpret_cast<const kDataType*>(s.qkm.data_ptr()),
-        s.delta_s.data_ptr<float>(), Nb, Nh, Nh_kv, Mb, Nkv, Nkv_pad,
-        static_cast<int>(K.size(3)), stream, &Lkv, causal ? 1 : 0, q_start_row,
-        dev_id);
+        reinterpret_cast<kDataType*>(s.delta_s.data_ptr()), Nb, Nh, Nh_kv, Mb,
+        Nkv, Nkv_pad, static_cast<int>(K.size(3)), stream, &Lkv, causal ? 1 : 0,
+        q_start_row, dev_id);
 
     // smooth_v: per-(b,hkv) V column mean. The attention kernel computes,
     // in exact math,
@@ -442,7 +448,7 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
     sfvt_ptr = s.sfvt.data_ptr<uint8_t>();
     qm_ptr = s.qm.data_ptr<float>();
     km_f32_ptr = s.km_f32.data_ptr<float>();
-    delta_s_ptr = s.delta_s.data_ptr<float>();
+    delta_s_ptr = reinterpret_cast<float*>(s.delta_s.data_ptr());
     vm_v_ptr = fp4_smooth_v ? s.vm_v.data_ptr<float>() : nullptr;
     km_rot_ptr = fused_wht ? s.km_rot_f32.data_ptr<float>() : nullptr;
     qm_rot_ptr = fused_wht ? s.qm_rot.data_ptr<float>() : nullptr;
@@ -506,6 +512,9 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
   auto tma_sfvt = make_tma_copy<uint16_t>(
       SM90_TMA_LOAD{}, mSFVt, SmemLayoutSFVt{}(_, _, _0{}),
       Shape<Int<kHeadDim>, Int<kBc>>{}, _1{});
+  // DS is loaded by producer warp 1 from ds_data (2-byte input dtype) and
+  // expanded to FP32 sDS, not by TMA; keep the original float-typed dummy TMA
+  // descriptor only so TmaDS and kernel parameter offsets stay unchanged.
   // int64 extents: tile_to_shape/make_ordered_layout accumulate the block
   // strides as products of these extents in their own integer type. With
   // int32 the batch-mode stride Nkv_pad * (Nq_pad/kBr) * Nh overflows
@@ -607,16 +616,16 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
   float* softmax_lse_ptr = need_lse ? softmax_lse.data_ptr<float>() : nullptr;
   auto O_ptr = reinterpret_cast<ElementO*>(O.data_ptr());
   const dim3 block(kNumThreads, 1, 1);
-  // Grid dispatch: causal uses one work per CTA (num_ctas == total_work) to
-  // avoid tail-wave straggler imbalance from works = (k * num_ctas + r) and
-  // balance variable causal lengths; dense keeps a persistent grid of at
-  // most sm_count CTAs so the next work's Q/K prefetch overlaps the current
-  // epilogue (isolated A/B: dense persistent is ~1.1-1.6% faster at small
-  // total_work such as Nq=1024 and ~0.1-0.4% faster at large dense).
+  // Grid dispatch: one CTA per work (num_ctas == total_work; mb below must
+  // equal the kernel's MB formula), so the kernel's grid-strided work loop
+  // runs exactly one iteration per CTA. This avoids tail-wave straggler
+  // imbalance on causal and removes cross-work epilogue/Q-TMA serialization
+  // and static grid-stride work-count skew on dense and cross shapes (final-
+  // stack A/B vs persistent 110-CTA dense grid: +0.3-0.5% on large dense;
+  // official bench med self_32k 1.0517->1.0542, gqa_32k 1.0502->1.0543).
   const int mb = (Nq - q_start_row + kBr - 1) / kBr;
   const int total_work = mb * Nb * Nh;
-  const int num_ctas =
-      causal ? total_work : std::min(total_work, dev_info.sm_count);
+  const int num_ctas = total_work;
   const dim3 grid(num_ctas, 1, 1);
   const auto launch_with = [&](auto bias_tag, const auto& tma_bias_sel,
                                auto mode_c, auto b4_c, auto causal_lpt_tag) {
@@ -648,7 +657,7 @@ void launch_cute_fwd_persist_d_fp4_sm120_v(torch::Tensor Q, torch::Tensor K,
         scale, Tc, causal, total_q_rows, Nb, q_start_row, nhd_out, bias.ptr,
         bias.dtype, bias.stride_b, bias.stride_h, bias.stride_m, bias.stride_n,
         bias_plan.mode != 0 ? bias_plan.m_total : (long long)1,
-        lpt_heads_per_sec);
+        lpt_heads_per_sec, static_cast<const void*>(delta_s_ptr));
   };
   // Bias tags select the kernel table; no-bias selects between the default
   // and LPT-capable scheduling tags. LPT is default-on for causal
