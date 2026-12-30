@@ -21,6 +21,7 @@
 
 ## Latest News
 
+- [2026-12] 🦅 FFPA [**FP4 Attention**](#end-to-end-inference) achieving **620 TOPS** (N=32K) for D=128 on NVIDIA RTX PRO 5000. 🎉🎉
 - [2026-09] 🚪 FFPA now supports [**FP8 Attention**](#end-to-end-inference) for **sm_89 (Ada)** and achieving **1.5x~1.8x**🎉 speedup over PyTorch SDPA (BF16) for D=64~224 on NVIDIA L20. Stay tuned for future updates. 🎉🎉
 - [2026-09] 🎯 FFPA now supports **attn_mask** for [**FP8/FP4 Attention**](#end-to-end-inference) and achieving **4.4x~4.9x**🎉 speedup over PyTorch SDPA (BF16) for D=64/128 on NVIDIA RTX PRO 5000. Stay tuned for future updates. 🎉🎉
 - [2026-08] 🚀 Add [**FFPA FP8/FP4**](#end-to-end-inference) benchmark results (compare with **Sage-2/3**) for NVIDIA RTX [5090](#end-to-end-inference), RTX PRO [5000/6000](#end-to-end-inference), achieving significant speedup for FP4 Attention (nearly [**1000 TOPS**](#end-to-end-inference) for D=128 on PRO 6000). 🎉🎉
@@ -40,10 +41,10 @@
 First, install the prebuilt package from [PyPI](https://pypi.org/project/ffpa-attn/) or build [ffpa-attn](https://github.com/vipshop/ffpa-attn) from source. The CUDA extension ships under the same name from a separate index, one per CUDA toolkit -- see [Installation](./docs/user_guide/install.md):
 
 ```bash
-pip3 install "ffpa-attn==0.2.7" # Default, pure Python, Triton + CuTe-DSL backends.
+pip3 install "ffpa-attn==0.2.8" # Default, pure Python, Triton + CuTe-DSL backends.
 # Or, the same distribution with the CUDA extension compiled in (forward only):
 # Linux x86_64, a torch built against CUDA 13 -- install torch first, then.
-pip3 install "ffpa-attn==0.2.7+cu13" --extra-index-url https://vipshop.github.io/ffpa-attn/whl/cu13/
+pip3 install "ffpa-attn==0.2.8+cu13" --extra-index-url https://vipshop.github.io/ffpa-attn/whl/cu13/
 ```
 
 ```bash
@@ -172,14 +173,14 @@ FFPA supports multiple backends for the forward and backward pass, including: [`
 |Backend|Arch|Fwd|Bwd|Headdim|Autotune|Speedup|Recommend|
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 |SDPA|sm>=75|✔|✔|All|✖️|**1.0x**|sm>=75|
-|CUDA|sm>=80|✔|✖️|320~1024|✖️|**1.5x~3x**|sm_80~89,120{a,f}|
+|CUDA|sm>=80|✔|✖️|320~1024|✖️|**1.5x~3x**|sm_80~89,120a|
 |CUDA FP8|sm_89|✔|✖️|64~224|✖️|**1.5x~1.8x**|sm_89|
-|CUDA FP8|sm_120{a,f}|✔|✖️|64~1024|✖️|**3x~6x**|sm_120{a,f}|
-|CUDA FP4|sm_120{a,f}|✔|✖️|64~512|✖️|**4x~7x**|sm_120{a,f}|
+|CUDA FP8|sm_120a|✔|✖️|64~1024|✖️|**3x~6x**|sm_120a|
+|CUDA FP4|sm_120a|✔|✖️|64~512|✖️|**4x~7x**|sm_120a|
 |Triton|sm>=80|✔|✔|320~1024|✔|**1.5x~5x**|sm>=80|
-|CuTe-DSL|sm>=80|✔|✔|320~1024|✖️|**1.5x~2x**|sm_80~89,120{a,f}|
+|CuTe-DSL|sm>=80|✔|✔|320~1024|✖️|**1.5x~2x**|sm_80~89,120a|
 |CuTe-DSL|sm_90a|✔|✔|320~512|✖️|**3x~6x**|sm_90a|
-|CuTe-DSL|sm_100a,sm_103a|✔|✔|512|✖️|**6x~15x**|sm_100a,sm_103a|
+|CuTe-DSL|sm_100a,103a|✔|✔|512|✖️|**6x~15x**|sm_100a,103a|
 
 </div>
 
@@ -209,11 +210,6 @@ NVIDIA-NeMo Automodel PR [#2436](https://github.com/NVIDIA-NeMo/Automodel/pull/2
 
 <div align='center'>
   <img src='./docs/assets/perf/bench/bench_fp8_tflops_nvidia-rtx-pro-5000-72gb-blackwell_B1_H32_Hkv8_D128_bf16_default.png' width='820px'><br>
-  <!--
-  <img src='./docs/assets/perf/bench/bench_fp8_tflops_nvidia-rtx-pro-6000-blackwell-server-edition_B1_H32_Hkv8_D128_bf16_default.png' width='800px'><br>
-  <img src='./docs/assets/perf/bench/bench_fp8_tflops_nvidia-geforce-rtx-5090_B1_H32_Hkv8_D128_bf16_default.png' width='800px'><br>
-  <p><i><b>FP8 Attention</b> for D=128: FFPA vs SageAttention-2 on NVIDIA RTX PRO 5000. </i></p>
-  -->
 </div>
 
 The FFPA (FP8/FP4) attention has fully integrated into [Cache-DiT](https://github.com/vipshop/cache-dit). Currently, the FP8/FP4 attention supports most of the attention headdims range from **64** to **1024** (Sage-2/3 only supports D<=128), including any headdims that can be div by **8** (e.g, 120), covering **self-attention, cross, causal, attn_mask** and **GQA/MQA**.
@@ -221,11 +217,6 @@ The FFPA (FP8/FP4) attention has fully integrated into [Cache-DiT](https://githu
 <div align='center'>
   <img src='./docs/assets/perf/bench/bench_fp4_tflops_nvidia-rtx-pro-5000-72gb-blackwell_B1_H32_Hkv8_D128_bf16.png'
   width='820px'><br>
-  <!--
-  <img src='./docs/assets/perf/bench/bench_fp4_tflops_nvidia-rtx-pro-6000-blackwell-server-edition_B1_H32_Hkv8_D128_bf16.png' width='800px'><br>
-  <img src='./docs/assets/perf/bench/bench_fp4_tflops_nvidia-geforce-rtx-5090_B1_H32_Hkv8_D128_bf16.png' width='800px'><br>
-  <p><i><b>FP4 Attention</b> for D=128: FFPA vs SageAttention-3 on NVIDIA RTX PRO 5000. </i></p>
-  -->
 </div>
 
 The kernel benchmark results show that FFPA FP8 is comparable or slightly better than SageAttention-2 at D=128, and FFPA FP4 is significantly better than SageAttention-3 at D=128 on NVIDIA RTX PRO 5000/6000/5090. Please check [🧱 How to Reproduce](./bench/README.md#fp8-and-fp4) for more details. Feel free to take a try for your Diffusion models.
